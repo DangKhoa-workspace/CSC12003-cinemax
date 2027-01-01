@@ -2,7 +2,9 @@
 -- ĐỒ ÁN THỰC HÀNH CSC12003 - HỆ QUẢN TRỊ CƠ SỞ DỮ LIỆU
 -- HỆ THỐNG QUẢN LÝ BÁN VÉ VÀ DỊCH VỤ RẠP CHIẾU PHIM CINEMAX
 -- File 01: Khởi tạo CSDL CineMaxDB & Lược đồ Quan hệ Chuẩn 3NF
--- Task 06 [T-DB-01]: Khởi tạo CSDL (tắt RCSI) & 7 bảng Hạ tầng Rạp - Lịch chiếu
+--   - Task 06 [T-DB-01] (Hoàng Lê Đăng Khoa - 24120343): CSDL (RCSI OFF) & 7 bảng Hạ tầng - Lịch chiếu
+--   - Task 07 [T-DB-02] (Hoàng Lê Đăng Khoa - 24120343): 7 bảng Nhân sự - Khách hàng - Tài khoản - Vận hành
+--   - Task 08 [T-DB-03] (Đỗ Bá Danh Lộc - 24122041): 6 bảng Hóa đơn - Vé - Dịch vụ - Combo - Tồn kho
 -- ============================================================================
 
 SET ANSI_NULLS ON;
@@ -92,6 +94,50 @@ CREATE TABLE dbo.BANG_GIA_CHUAN (
 );
 GO
 
+-- 8. KHACH_HANG (Khách hàng và hội viên - đặt trước TAI_KHOAN để thỏa FK)
+CREATE TABLE dbo.KHACH_HANG (
+    MaKH            VARCHAR(10)     NOT NULL,
+    HoTen           NVARCHAR(100)   NOT NULL,
+    SoDienThoai     VARCHAR(15)     NOT NULL,
+    Email           VARCHAR(100)    NULL,
+    LoaiThe         NVARCHAR(30)    NOT NULL,
+    DiemTichLuy     INT             NOT NULL CONSTRAINT DF_KH_DIEM DEFAULT (0),
+    CONSTRAINT PK_KHACH_HANG PRIMARY KEY (MaKH)
+);
+GO
+
+-- 9. NHAN_VIEN (Nhân viên hệ thống CineMax - đặt trước TAI_KHOAN để thỏa FK)
+CREATE TABLE dbo.NHAN_VIEN (
+    MaNV            VARCHAR(10)     NOT NULL,
+    MaCumRap        VARCHAR(10)     NOT NULL,
+    HoTen           NVARCHAR(100)   NOT NULL,
+    NgaySinh        DATE            NOT NULL,
+    GioiTinh        NVARCHAR(10)    NOT NULL,
+    CCCD            VARCHAR(15)     NOT NULL,
+    DiaChi          NVARCHAR(255)   NOT NULL,
+    SoDienThoai     VARCHAR(15)     NOT NULL,
+    ChucVu          NVARCHAR(30)    NOT NULL,
+    LuongCoBan      DECIMAL(12, 2)  NOT NULL,
+    CONSTRAINT PK_NHAN_VIEN PRIMARY KEY (MaNV),
+    CONSTRAINT FK_NV_CUMRAP FOREIGN KEY (MaCumRap) REFERENCES dbo.CUM_RAP(MaCumRap)
+);
+GO
+
+-- 10. TAI_KHOAN (Tài khoản đăng nhập & phân quyền - đặt trước CHI_TIET_SUAT_GHE để thỏa FK MaTK_GiuCho)
+CREATE TABLE dbo.TAI_KHOAN (
+    MaTK            VARCHAR(10)     NOT NULL,
+    TenDangNhap     VARCHAR(50)     NOT NULL,
+    MatKhau         VARCHAR(255)    NOT NULL,
+    VaiTro          NVARCHAR(30)    NOT NULL,
+    MaNV            VARCHAR(10)     NULL,
+    MaKH            VARCHAR(10)     NULL,
+    TrangThai       NVARCHAR(20)    NOT NULL,
+    CONSTRAINT PK_TAI_KHOAN PRIMARY KEY (MaTK),
+    CONSTRAINT FK_TK_NHANVIEN FOREIGN KEY (MaNV) REFERENCES dbo.NHAN_VIEN(MaNV),
+    CONSTRAINT FK_TK_KHACHHANG FOREIGN KEY (MaKH) REFERENCES dbo.KHACH_HANG(MaKH)
+);
+GO
+
 -- 6. SUAT_CHIEU (Lịch suất chiếu phim)
 CREATE TABLE dbo.SUAT_CHIEU (
     MaSuat                  VARCHAR(10)     NOT NULL,
@@ -121,6 +167,76 @@ CREATE TABLE dbo.CHI_TIET_SUAT_GHE (
     GiaVe           DECIMAL(10, 2)  NOT NULL,
     CONSTRAINT PK_CHI_TIET_SUAT_GHE PRIMARY KEY (MaSuat, MaGhe),
     CONSTRAINT FK_CTSG_SUAT FOREIGN KEY (MaSuat) REFERENCES dbo.SUAT_CHIEU(MaSuat),
-    CONSTRAINT FK_CTSG_GHE FOREIGN KEY (MaGhe) REFERENCES dbo.GHE(MaGhe)
+    CONSTRAINT FK_CTSG_GHE FOREIGN KEY (MaGhe) REFERENCES dbo.GHE(MaGhe),
+    CONSTRAINT FK_CTSG_TAIKHOAN FOREIGN KEY (MaTK_GiuCho) REFERENCES dbo.TAI_KHOAN(MaTK)
 );
 GO
+
+-- 11. PHAN_CA (Lịch phân ca làm việc nhân viên)
+CREATE TABLE dbo.PHAN_CA (
+    MaPhanCa        VARCHAR(12)     NOT NULL,
+    MaNV            VARCHAR(10)     NOT NULL,
+    MaNV_QuanLy     VARCHAR(10)     NOT NULL,
+    NgayLamViec     DATE            NOT NULL,
+    CaLamViec       NVARCHAR(30)    NOT NULL,
+    TrangThai       NVARCHAR(30)    NOT NULL,
+    CONSTRAINT PK_PHAN_CA PRIMARY KEY (MaPhanCa),
+    CONSTRAINT FK_PC_NV FOREIGN KEY (MaNV) REFERENCES dbo.NHAN_VIEN(MaNV),
+    CONSTRAINT FK_PC_QL FOREIGN KEY (MaNV_QuanLy) REFERENCES dbo.NHAN_VIEN(MaNV)
+);
+GO
+
+-- 12. DON_NGHI_PHEP (Đơn xin nghỉ phép của nhân viên)
+CREATE TABLE dbo.DON_NGHI_PHEP (
+    MaDon           VARCHAR(12)     NOT NULL,
+    MaNV_XinNghi    VARCHAR(10)     NOT NULL,
+    NgayBatDau      DATE            NOT NULL,
+    NgayKetThuc     DATE            NOT NULL,
+    LyDo            NVARCHAR(255)   NOT NULL,
+    TrangThaiDuyet  NVARCHAR(30)    NOT NULL,
+    MaNV_Duyet      VARCHAR(10)     NULL,
+    NgayDuyet       DATETIME        NULL,
+    CONSTRAINT PK_DON_NGHI_PHEP PRIMARY KEY (MaDon),
+    CONSTRAINT FK_DNP_NVXIN FOREIGN KEY (MaNV_XinNghi) REFERENCES dbo.NHAN_VIEN(MaNV),
+    CONSTRAINT FK_DNP_NVDUYET FOREIGN KEY (MaNV_Duyet) REFERENCES dbo.NHAN_VIEN(MaNV)
+);
+GO
+
+-- 19. LICH_SU_BAO_TRI_PHONG (Nhật ký kỹ thuật phòng chiếu & ghế)
+CREATE TABLE dbo.LICH_SU_BAO_TRI_PHONG (
+    MaBaoTri            VARCHAR(12)     NOT NULL,
+    MaPhong             VARCHAR(10)     NOT NULL,
+    MaGhe               VARCHAR(15)     NULL,
+    MaNV_KyThuat        VARCHAR(10)     NOT NULL,
+    ThoiDiemKiemTra     DATETIME        NOT NULL CONSTRAINT DF_LSBT_THOIDIEM DEFAULT (GETDATE()),
+    LoaiHangMuc         NVARCHAR(50)    NOT NULL,
+    TinhTrang           NVARCHAR(100)   NOT NULL,
+    BienPhapXuLy        NVARCHAR(255)   NULL,
+    CONSTRAINT PK_LICH_SU_BAO_TRI_PHONG PRIMARY KEY (MaBaoTri),
+    CONSTRAINT FK_LSBT_PHONG FOREIGN KEY (MaPhong) REFERENCES dbo.PHONG_CHIEU(MaPhong),
+    CONSTRAINT FK_LSBT_GHE FOREIGN KEY (MaGhe) REFERENCES dbo.GHE(MaGhe),
+    CONSTRAINT FK_LSBT_NVKT FOREIGN KEY (MaNV_KyThuat) REFERENCES dbo.NHAN_VIEN(MaNV)
+);
+GO
+
+-- 20. THAM_SO_HE_THONG (Cấu hình tham số vận hành)
+CREATE TABLE dbo.THAM_SO_HE_THONG (
+    TenThamSo   VARCHAR(50)     NOT NULL,
+    GiaTri      NVARCHAR(100)   NOT NULL,
+    DonVi       NVARCHAR(30)    NOT NULL,
+    MoTa        NVARCHAR(255)   NOT NULL,
+    CONSTRAINT PK_THAM_SO_HE_THONG PRIMARY KEY (TenThamSo)
+);
+GO
+
+-- ============================================================================
+-- PHẦN TIẾP THEO - TASK 08 [T-DB-03] (Người làm: Đỗ Bá Danh Lộc - 24122041)
+-- Viết tiếp DDL cho 6 bảng giao dịch & dịch vụ để hoàn tất 20/20 bảng chuẩn 3NF:
+--   13. dbo.HOA_DON
+--   14. dbo.VE_XEM_PHIM (khai báo Composite FK_VE_SUATGHE tham chiếu MaSuat, MaGhe)
+--   15. dbo.DICH_VU
+--   16. dbo.CHI_TIET_COMBO
+--   17. dbo.TON_KHO_CUM_RAP
+--   18. dbo.CHI_TIET_HOA_DON_DV
+-- (Tham chiếu kiểu dữ liệu chuẩn tại docs/THONG_NHAT_SCHEMA_VA_RANG_BUOC_DOT1_2.md)
+-- ============================================================================
