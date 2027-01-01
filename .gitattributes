@@ -1,0 +1,18 @@
+# Khóa cứng chuẩn văn bản UTF-8 để tránh lỗi dấu tiếng Việt giữa 2 máy Windows
+* text=auto eol=lf
+*.sql text working-tree-encoding=UTF-8 eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.json text eol=lf
+*.css text eol=lf
+*.md text eol=lf
+*.ps1 text eol=crlf
+
+# File nhị phân không tự động chuyển đổi dòng
+*.docx binary
+*.xlsx binary
+*.pdf binary
+*.png binary
+*.jpg binary
