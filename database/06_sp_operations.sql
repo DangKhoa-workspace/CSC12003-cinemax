@@ -370,6 +370,491 @@ GO
 -- (sp_QL01_QuanLyNhanVien .. sp_QL09_ThongKeDoanhThuHoaHong)
 -- ============================================================================
 
+-- QL01: Quản lý hồ sơ nhân viên (tài khoản đăng nhập được quản lý riêng ở AD01)
+CREATE OR ALTER PROCEDURE dbo.sp_QL01_QuanLyNhanVien
+    @HanhDong       VARCHAR(20) = 'LIST', -- LIST | CREATE | UPDATE | DELETE
+    @MaNV           VARCHAR(10) = NULL,
+    @MaCumRap       VARCHAR(10) = NULL,
+    @HoTen          NVARCHAR(100) = NULL,
+    @NgaySinh       DATE = NULL,
+    @GioiTinh       NVARCHAR(10) = NULL,
+    @CCCD           VARCHAR(15) = NULL,
+    @DiaChi         NVARCHAR(255) = NULL,
+    @SoDienThoai    VARCHAR(15) = NULL,
+    @ChucVu         NVARCHAR(30) = NULL,
+    @LuongCoBan     DECIMAL(12,2) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'LIST'
+    BEGIN
+        SELECT nv.MaNV, nv.MaCumRap, cr.TenCumRap, nv.HoTen, nv.NgaySinh, nv.GioiTinh,
+               nv.CCCD, nv.DiaChi, nv.SoDienThoai, nv.ChucVu, nv.LuongCoBan
+        FROM dbo.NHAN_VIEN nv
+        INNER JOIN dbo.CUM_RAP cr ON cr.MaCumRap = nv.MaCumRap
+        WHERE @MaNV IS NULL OR nv.MaNV = @MaNV
+        ORDER BY nv.MaNV;
+        RETURN;
+    END
+
+    IF @HanhDong IS NULL OR @HanhDong NOT IN ('CREATE', 'UPDATE', 'DELETE')
+    BEGIN
+        THROW 51001, 'HanhDong must be LIST, CREATE, UPDATE, or DELETE.', 1;
+    END
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF @HanhDong = 'CREATE'
+        BEGIN
+            IF @MaCumRap IS NULL OR @HoTen IS NULL OR @NgaySinh IS NULL OR @GioiTinh IS NULL
+               OR @CCCD IS NULL OR @DiaChi IS NULL OR @SoDienThoai IS NULL OR @ChucVu IS NULL
+               OR @LuongCoBan IS NULL OR @LuongCoBan <= 0
+                THROW 51002, 'Employee fields are required and salary must be positive.', 1;
+
+            IF @MaNV IS NULL
+            BEGIN
+                DECLARE @NextNV INT;
+                SELECT @NextNV = ISNULL(MAX(TRY_CONVERT(INT, SUBSTRING(MaNV, 3, 8))), 0) + 1
+                FROM dbo.NHAN_VIEN WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaNV LIKE 'NV%';
+                SET @MaNV = 'NV' + RIGHT('00' + CONVERT(VARCHAR(8), @NextNV), CASE WHEN @NextNV >= 100 THEN 3 ELSE 2 END);
+            END
+
+            INSERT INTO dbo.NHAN_VIEN (MaNV, MaCumRap, HoTen, NgaySinh, GioiTinh, CCCD, DiaChi, SoDienThoai, ChucVu, LuongCoBan)
+            VALUES (@MaNV, @MaCumRap, @HoTen, @NgaySinh, @GioiTinh, @CCCD, @DiaChi, @SoDienThoai, @ChucVu, @LuongCoBan);
+        END
+        ELSE IF @HanhDong = 'UPDATE'
+        BEGIN
+            IF @MaNV IS NULL
+                THROW 51003, 'MaNV is required to update an employee.', 1;
+
+            UPDATE dbo.NHAN_VIEN
+            SET MaCumRap = ISNULL(@MaCumRap, MaCumRap),
+                HoTen = ISNULL(@HoTen, HoTen),
+                NgaySinh = ISNULL(@NgaySinh, NgaySinh),
+                GioiTinh = ISNULL(@GioiTinh, GioiTinh),
+                CCCD = ISNULL(@CCCD, CCCD),
+                DiaChi = ISNULL(@DiaChi, DiaChi),
+                SoDienThoai = ISNULL(@SoDienThoai, SoDienThoai),
+                ChucVu = ISNULL(@ChucVu, ChucVu),
+                LuongCoBan = ISNULL(@LuongCoBan, LuongCoBan)
+            WHERE MaNV = @MaNV;
+
+            IF @@ROWCOUNT = 0
+                THROW 51004, 'Employee was not found.', 1;
+        END
+        ELSE
+        BEGIN
+            IF @MaNV IS NULL
+                THROW 51005, 'MaNV is required to delete an employee.', 1;
+
+            DELETE FROM dbo.NHAN_VIEN WHERE MaNV = @MaNV;
+            IF @@ROWCOUNT = 0
+                THROW 51006, 'Employee was not found.', 1;
+        END
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT nv.MaNV, nv.MaCumRap, cr.TenCumRap, nv.HoTen, nv.NgaySinh, nv.GioiTinh,
+           nv.CCCD, nv.DiaChi, nv.SoDienThoai, nv.ChucVu, nv.LuongCoBan
+    FROM dbo.NHAN_VIEN nv
+    INNER JOIN dbo.CUM_RAP cr ON cr.MaCumRap = nv.MaCumRap
+    WHERE @MaNV IS NULL OR nv.MaNV = @MaNV
+    ORDER BY nv.MaNV;
+END;
+GO
+
+-- QL02: Phân ca; trigger RB_12 từ chối ca trùng ngày nghỉ đã duyệt
+CREATE OR ALTER PROCEDURE dbo.sp_QL02_QuanLyPhanCa
+    @HanhDong       VARCHAR(20) = 'LIST', -- LIST | UPSERT | DELETE
+    @MaPhanCa       VARCHAR(12) = NULL,
+    @MaNV           VARCHAR(10) = NULL,
+    @MaNV_QuanLy    VARCHAR(10) = NULL,
+    @NgayLamViec    DATE = NULL,
+    @CaLamViec      NVARCHAR(30) = NULL,
+    @TrangThai      NVARCHAR(30) = N'Đã phân công',
+    @NgayTu         DATE = NULL,
+    @NgayDen        DATE = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'LIST'
+    BEGIN
+        SELECT pc.MaPhanCa, pc.MaNV, nv.HoTen, pc.MaNV_QuanLy, ql.HoTen AS TenQuanLy,
+               pc.NgayLamViec, pc.CaLamViec, pc.TrangThai
+        FROM dbo.PHAN_CA pc
+        INNER JOIN dbo.NHAN_VIEN nv ON nv.MaNV = pc.MaNV
+        INNER JOIN dbo.NHAN_VIEN ql ON ql.MaNV = pc.MaNV_QuanLy
+        WHERE (@MaNV IS NULL OR pc.MaNV = @MaNV)
+          AND (@NgayTu IS NULL OR pc.NgayLamViec >= @NgayTu)
+          AND (@NgayDen IS NULL OR pc.NgayLamViec <= @NgayDen)
+        ORDER BY pc.NgayLamViec, pc.CaLamViec, pc.MaNV;
+        RETURN;
+    END
+
+    IF @HanhDong IS NULL OR @HanhDong NOT IN ('UPSERT', 'DELETE')
+        THROW 51011, 'HanhDong must be LIST, UPSERT, or DELETE.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF @HanhDong = 'UPSERT'
+        BEGIN
+            IF @MaNV IS NULL OR @MaNV_QuanLy IS NULL OR @NgayLamViec IS NULL OR @CaLamViec IS NULL
+                THROW 51012, 'Employee, manager, work date, and shift are required.', 1;
+
+            IF @MaPhanCa IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.PHAN_CA WHERE MaPhanCa = @MaPhanCa)
+            BEGIN
+                UPDATE dbo.PHAN_CA
+                SET MaNV = @MaNV,
+                    MaNV_QuanLy = @MaNV_QuanLy,
+                    NgayLamViec = @NgayLamViec,
+                    CaLamViec = @CaLamViec,
+                    TrangThai = @TrangThai
+                WHERE MaPhanCa = @MaPhanCa;
+            END
+            ELSE
+            BEGIN
+                IF @MaPhanCa IS NULL
+                BEGIN
+                    DECLARE @NextPC INT;
+                    SELECT @NextPC = ISNULL(MAX(TRY_CONVERT(INT, SUBSTRING(MaPhanCa, 3, 10))), 0) + 1
+                    FROM dbo.PHAN_CA WITH (UPDLOCK, HOLDLOCK)
+                    WHERE MaPhanCa LIKE 'PC%';
+                    SET @MaPhanCa = 'PC' + RIGHT('000' + CONVERT(VARCHAR(8), @NextPC), 3);
+                END
+
+                INSERT INTO dbo.PHAN_CA (MaPhanCa, MaNV, MaNV_QuanLy, NgayLamViec, CaLamViec, TrangThai)
+                VALUES (@MaPhanCa, @MaNV, @MaNV_QuanLy, @NgayLamViec, @CaLamViec, @TrangThai);
+            END
+        END
+        ELSE
+        BEGIN
+            IF @MaPhanCa IS NULL
+                THROW 51013, 'MaPhanCa is required to delete a shift.', 1;
+
+            DELETE FROM dbo.PHAN_CA WHERE MaPhanCa = @MaPhanCa;
+            IF @@ROWCOUNT = 0
+                THROW 51014, 'Shift was not found.', 1;
+        END
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT pc.MaPhanCa, pc.MaNV, nv.HoTen, pc.MaNV_QuanLy, ql.HoTen AS TenQuanLy,
+           pc.NgayLamViec, pc.CaLamViec, pc.TrangThai
+    FROM dbo.PHAN_CA pc
+    INNER JOIN dbo.NHAN_VIEN nv ON nv.MaNV = pc.MaNV
+    INNER JOIN dbo.NHAN_VIEN ql ON ql.MaNV = pc.MaNV_QuanLy
+    WHERE (@HanhDong = 'DELETE'
+           AND (@MaNV IS NULL OR pc.MaNV = @MaNV)
+           AND (@NgayTu IS NULL OR pc.NgayLamViec >= @NgayTu)
+           AND (@NgayDen IS NULL OR pc.NgayLamViec <= @NgayDen))
+       OR (@HanhDong = 'UPSERT' AND pc.MaPhanCa = @MaPhanCa)
+    ORDER BY pc.NgayLamViec, pc.CaLamViec, pc.MaNV;
+END;
+GO
+
+-- QL03: Quản lý đơn nghỉ; duyệt đơn sẽ chuyển các ca đang phân công trong khoảng nghỉ
+CREATE OR ALTER PROCEDURE dbo.sp_QL03_QuanLyDonNghiPhep
+    @HanhDong       VARCHAR(20) = 'LIST', -- LIST | CREATE | REVIEW
+    @MaDon          VARCHAR(12) = NULL,
+    @MaNV_XinNghi   VARCHAR(10) = NULL,
+    @NgayBatDau     DATE = NULL,
+    @NgayKetThuc    DATE = NULL,
+    @LyDo           NVARCHAR(255) = NULL,
+    @TrangThaiDuyet NVARCHAR(30) = NULL, -- Đã duyệt | Từ chối
+    @MaNV_Duyet     VARCHAR(10) = NULL,
+    @TrangThaiFilter NVARCHAR(30) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'LIST'
+    BEGIN
+        SELECT d.MaDon, d.MaNV_XinNghi, nv.HoTen AS TenNhanVien, d.NgayBatDau, d.NgayKetThuc,
+               d.LyDo, d.TrangThaiDuyet, d.MaNV_Duyet, ql.HoTen AS TenNguoiDuyet, d.NgayDuyet
+        FROM dbo.DON_NGHI_PHEP d
+        INNER JOIN dbo.NHAN_VIEN nv ON nv.MaNV = d.MaNV_XinNghi
+        LEFT JOIN dbo.NHAN_VIEN ql ON ql.MaNV = d.MaNV_Duyet
+        WHERE (@MaNV_XinNghi IS NULL OR d.MaNV_XinNghi = @MaNV_XinNghi)
+          AND (@TrangThaiFilter IS NULL OR d.TrangThaiDuyet = @TrangThaiFilter)
+        ORDER BY d.NgayBatDau DESC, d.MaDon;
+        RETURN;
+    END
+
+    IF @HanhDong IS NULL OR @HanhDong NOT IN ('CREATE', 'REVIEW')
+        THROW 51021, 'HanhDong must be LIST, CREATE, or REVIEW.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF @HanhDong = 'CREATE'
+        BEGIN
+            IF @MaNV_XinNghi IS NULL OR @NgayBatDau IS NULL OR @NgayKetThuc IS NULL OR @LyDo IS NULL
+                THROW 51022, 'Employee, leave dates, and reason are required.', 1;
+            IF @NgayKetThuc < @NgayBatDau
+                THROW 51023, 'Leave end date cannot be earlier than start date.', 1;
+
+            IF @MaDon IS NULL
+            BEGIN
+                DECLARE @NextNP INT;
+                SELECT @NextNP = ISNULL(MAX(TRY_CONVERT(INT, SUBSTRING(MaDon, 3, 10))), 0) + 1
+                FROM dbo.DON_NGHI_PHEP WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaDon LIKE 'NP%';
+                SET @MaDon = 'NP' + RIGHT('000' + CONVERT(VARCHAR(8), @NextNP), 3);
+            END
+
+            INSERT INTO dbo.DON_NGHI_PHEP
+                (MaDon, MaNV_XinNghi, NgayBatDau, NgayKetThuc, LyDo, TrangThaiDuyet, MaNV_Duyet, NgayDuyet)
+            VALUES
+                (@MaDon, @MaNV_XinNghi, @NgayBatDau, @NgayKetThuc, @LyDo, N'Chờ duyệt', NULL, NULL);
+        END
+        ELSE
+        BEGIN
+            IF @MaDon IS NULL OR @MaNV_Duyet IS NULL OR @TrangThaiDuyet IS NULL
+               OR @TrangThaiDuyet NOT IN (N'Đã duyệt', N'Từ chối')
+                THROW 51024, 'A pending leave request, reviewer, and valid review status are required.', 1;
+
+            UPDATE dbo.DON_NGHI_PHEP
+            SET TrangThaiDuyet = @TrangThaiDuyet,
+                MaNV_Duyet = @MaNV_Duyet,
+                NgayDuyet = GETDATE()
+            WHERE MaDon = @MaDon
+              AND TrangThaiDuyet = N'Chờ duyệt';
+
+            IF @@ROWCOUNT = 0
+                THROW 51025, 'Pending leave request was not found or was already reviewed.', 1;
+
+            IF @TrangThaiDuyet = N'Đã duyệt'
+            BEGIN
+                UPDATE pc
+                SET TrangThai = N'Nghỉ phép'
+                FROM dbo.PHAN_CA pc
+                INNER JOIN dbo.DON_NGHI_PHEP d ON d.MaNV_XinNghi = pc.MaNV
+                WHERE d.MaDon = @MaDon
+                  AND pc.NgayLamViec BETWEEN d.NgayBatDau AND d.NgayKetThuc
+                  AND pc.TrangThai = N'Đã phân công';
+            END
+        END
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT d.MaDon, d.MaNV_XinNghi, nv.HoTen AS TenNhanVien, d.NgayBatDau, d.NgayKetThuc,
+           d.LyDo, d.TrangThaiDuyet, d.MaNV_Duyet, ql.HoTen AS TenNguoiDuyet, d.NgayDuyet
+    FROM dbo.DON_NGHI_PHEP d
+    INNER JOIN dbo.NHAN_VIEN nv ON nv.MaNV = d.MaNV_XinNghi
+    LEFT JOIN dbo.NHAN_VIEN ql ON ql.MaNV = d.MaNV_Duyet
+    WHERE @MaDon IS NULL OR d.MaDon = @MaDon
+    ORDER BY d.NgayBatDau DESC, d.MaDon;
+END;
+GO
+
+-- QL04: Quản lý phim/phòng; tạo phòng mới sinh sơ đồ ghế chuẩn 5 hàng x 8 ghế
+CREATE OR ALTER PROCEDURE dbo.sp_QL04_QuanLyPhimVaPhong
+    @HanhDong       VARCHAR(20) = 'LIST_PHIM',
+    @MaPhim         VARCHAR(10) = NULL,
+    @TenPhim        NVARCHAR(200) = NULL,
+    @TheLoai        NVARCHAR(100) = NULL,
+    @ThoiLuong      INT = NULL,
+    @DaoDien        NVARCHAR(100) = NULL,
+    @NgayKhoiChieu  DATE = NULL,
+    @GioiHanTuoi    VARCHAR(10) = NULL,
+    @MaPhong        VARCHAR(10) = NULL,
+    @MaCumRap       VARCHAR(10) = NULL,
+    @TenPhong       NVARCHAR(50) = NULL,
+    @LoaiPhong      NVARCHAR(20) = NULL,
+    @TrangThaiPhong NVARCHAR(30) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'LIST_PHIM'
+    BEGIN
+        SELECT MaPhim, TenPhim, TheLoai, ThoiLuong, DaoDien, NgayKhoiChieu, GioiHanTuoi
+        FROM dbo.PHIM
+        WHERE @MaPhim IS NULL OR MaPhim = @MaPhim
+        ORDER BY TenPhim, MaPhim;
+        RETURN;
+    END
+
+    IF @HanhDong = 'LIST_PHONG'
+    BEGIN
+        SELECT pc.MaPhong, pc.MaCumRap, cr.TenCumRap, pc.TenPhong, pc.LoaiPhong, pc.TongSoGhe, pc.TrangThai,
+               COUNT(g.MaGhe) AS SoGheThucTe
+        FROM dbo.PHONG_CHIEU pc
+        INNER JOIN dbo.CUM_RAP cr ON cr.MaCumRap = pc.MaCumRap
+        LEFT JOIN dbo.GHE g ON g.MaPhong = pc.MaPhong
+        WHERE @MaPhong IS NULL OR pc.MaPhong = @MaPhong
+        GROUP BY pc.MaPhong, pc.MaCumRap, cr.TenCumRap, pc.TenPhong, pc.LoaiPhong, pc.TongSoGhe, pc.TrangThai
+        ORDER BY pc.MaCumRap, pc.MaPhong;
+        RETURN;
+    END
+
+    IF @HanhDong IS NULL OR @HanhDong NOT IN ('CREATE_PHIM', 'UPDATE_PHIM', 'DELETE_PHIM',
+                                              'CREATE_PHONG', 'UPDATE_PHONG', 'DELETE_PHONG')
+        THROW 51031, 'Unsupported film/room action.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF @HanhDong = 'CREATE_PHIM'
+        BEGIN
+            IF @TenPhim IS NULL OR @TheLoai IS NULL OR @ThoiLuong IS NULL
+               OR @NgayKhoiChieu IS NULL OR @GioiHanTuoi IS NULL
+                THROW 51032, 'Film title, genre, duration, release date, and age rating are required.', 1;
+
+            IF @MaPhim IS NULL
+            BEGIN
+                DECLARE @NextMV INT;
+                SELECT @NextMV = ISNULL(MAX(TRY_CONVERT(INT, SUBSTRING(MaPhim, 3, 8))), 0) + 1
+                FROM dbo.PHIM WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaPhim LIKE 'MV%';
+                SET @MaPhim = 'MV' + RIGHT('00' + CONVERT(VARCHAR(8), @NextMV), 2);
+            END
+
+            INSERT INTO dbo.PHIM (MaPhim, TenPhim, TheLoai, ThoiLuong, DaoDien, NgayKhoiChieu, GioiHanTuoi)
+            VALUES (@MaPhim, @TenPhim, @TheLoai, @ThoiLuong, @DaoDien, @NgayKhoiChieu, @GioiHanTuoi);
+        END
+        ELSE IF @HanhDong = 'UPDATE_PHIM'
+        BEGIN
+            IF @MaPhim IS NULL
+                THROW 51033, 'MaPhim is required to update a film.', 1;
+
+            UPDATE dbo.PHIM
+            SET TenPhim = ISNULL(@TenPhim, TenPhim),
+                TheLoai = ISNULL(@TheLoai, TheLoai),
+                ThoiLuong = ISNULL(@ThoiLuong, ThoiLuong),
+                DaoDien = ISNULL(@DaoDien, DaoDien),
+                NgayKhoiChieu = ISNULL(@NgayKhoiChieu, NgayKhoiChieu),
+                GioiHanTuoi = ISNULL(@GioiHanTuoi, GioiHanTuoi)
+            WHERE MaPhim = @MaPhim;
+            IF @@ROWCOUNT = 0
+                THROW 51034, 'Film was not found.', 1;
+        END
+        ELSE IF @HanhDong = 'DELETE_PHIM'
+        BEGIN
+            IF @MaPhim IS NULL
+                THROW 51035, 'MaPhim is required to delete a film.', 1;
+            IF EXISTS (SELECT 1 FROM dbo.SUAT_CHIEU WHERE MaPhim = @MaPhim)
+                THROW 51036, 'Cannot delete a film referenced by showtimes.', 1;
+
+            DELETE FROM dbo.PHIM WHERE MaPhim = @MaPhim;
+            IF @@ROWCOUNT = 0
+                THROW 51037, 'Film was not found.', 1;
+        END
+        ELSE IF @HanhDong = 'CREATE_PHONG'
+        BEGIN
+            IF @MaCumRap IS NULL OR @TenPhong IS NULL OR @LoaiPhong IS NULL
+                THROW 51038, 'Cluster, room name, and room type are required.', 1;
+
+            IF @MaPhong IS NULL
+            BEGIN
+                DECLARE @NextPhong INT;
+                SELECT @NextPhong = ISNULL(MAX(TRY_CONVERT(INT, SUBSTRING(MaPhong, 2, 9))), 0) + 1
+                FROM dbo.PHONG_CHIEU WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaPhong LIKE 'P%';
+                SET @MaPhong = 'P' + RIGHT('00' + CONVERT(VARCHAR(8), @NextPhong), 2);
+            END
+
+            INSERT INTO dbo.PHONG_CHIEU (MaPhong, MaCumRap, TenPhong, LoaiPhong, TongSoGhe, TrangThai)
+            VALUES (@MaPhong, @MaCumRap, @TenPhong, @LoaiPhong, 40, ISNULL(@TrangThaiPhong, N'Sẵn sàng'));
+
+            ;WITH Rows5 AS (
+                SELECT 'A' AS HangGhe, N'Thường' AS LoaiGhe UNION ALL
+                SELECT 'B', N'Thường' UNION ALL
+                SELECT 'C', N'VIP' UNION ALL
+                SELECT 'D', N'VIP' UNION ALL
+                SELECT 'E', N'Đôi'
+            ),
+            Cols8 AS (
+                SELECT 1 AS SoThuTu UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4
+                UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8
+            )
+            INSERT INTO dbo.GHE (MaGhe, MaPhong, HangGhe, SoThuTu, LoaiGhe, TrangThaiGhe)
+            SELECT @MaPhong + '_' + r.HangGhe + RIGHT('0' + CONVERT(VARCHAR(2), c.SoThuTu), 2),
+                   @MaPhong, r.HangGhe, c.SoThuTu, r.LoaiGhe, N'Hoạt động'
+            FROM Rows5 r
+            CROSS JOIN Cols8 c;
+        END
+        ELSE IF @HanhDong = 'UPDATE_PHONG'
+        BEGIN
+            IF @MaPhong IS NULL
+                THROW 51039, 'MaPhong is required to update a room.', 1;
+
+            UPDATE dbo.PHONG_CHIEU
+            SET MaCumRap = ISNULL(@MaCumRap, MaCumRap),
+                TenPhong = ISNULL(@TenPhong, TenPhong),
+                LoaiPhong = ISNULL(@LoaiPhong, LoaiPhong),
+                TrangThai = ISNULL(@TrangThaiPhong, TrangThai)
+            WHERE MaPhong = @MaPhong;
+            IF @@ROWCOUNT = 0
+                THROW 51040, 'Room was not found.', 1;
+        END
+        ELSE
+        BEGIN
+            IF @MaPhong IS NULL
+                THROW 51041, 'MaPhong is required to delete a room.', 1;
+            IF EXISTS (SELECT 1 FROM dbo.SUAT_CHIEU WHERE MaPhong = @MaPhong)
+                THROW 51042, 'Cannot delete a room referenced by showtimes.', 1;
+            IF EXISTS (SELECT 1 FROM dbo.LICH_SU_BAO_TRI_PHONG WHERE MaPhong = @MaPhong)
+                THROW 51043, 'Cannot delete a room with maintenance history.', 1;
+
+            DELETE FROM dbo.GHE WHERE MaPhong = @MaPhong;
+            DELETE FROM dbo.PHONG_CHIEU WHERE MaPhong = @MaPhong;
+            IF @@ROWCOUNT = 0
+                THROW 51044, 'Room was not found.', 1;
+        END
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    IF @HanhDong LIKE '%PHIM'
+    BEGIN
+        SELECT MaPhim, TenPhim, TheLoai, ThoiLuong, DaoDien, NgayKhoiChieu, GioiHanTuoi
+        FROM dbo.PHIM
+        WHERE @MaPhim IS NULL OR MaPhim = @MaPhim
+        ORDER BY TenPhim, MaPhim;
+    END
+    ELSE
+    BEGIN
+        SELECT pc.MaPhong, pc.MaCumRap, cr.TenCumRap, pc.TenPhong, pc.LoaiPhong, pc.TongSoGhe, pc.TrangThai,
+               COUNT(g.MaGhe) AS SoGheThucTe
+        FROM dbo.PHONG_CHIEU pc
+        INNER JOIN dbo.CUM_RAP cr ON cr.MaCumRap = pc.MaCumRap
+        LEFT JOIN dbo.GHE g ON g.MaPhong = pc.MaPhong
+        WHERE @MaPhong IS NULL OR pc.MaPhong = @MaPhong
+        GROUP BY pc.MaPhong, pc.MaCumRap, cr.TenCumRap, pc.TenPhong, pc.LoaiPhong, pc.TongSoGhe, pc.TrangThai
+        ORDER BY pc.MaCumRap, pc.MaPhong;
+    END
+END;
+GO
+
 -- ============================================================================
 -- 4. PHÂN HỆ NHÂN VIÊN KỸ THUẬT (KT01, KT02)
 -- ============================================================================
