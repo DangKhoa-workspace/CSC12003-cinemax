@@ -223,8 +223,146 @@ GO
 
 -- ============================================================================
 -- 2. PHÂN HỆ QUẢN TRỊ HỆ THỐNG - ADMIN (AD01, AD02, AD03)
--- [PENDING - Task 14 / T-SP-02 - Hoàng Lê Đăng Khoa]
 -- ============================================================================
+
+-- AD01: Quản lý tài khoản đăng nhập & Phân quyền RBAC
+CREATE OR ALTER PROCEDURE dbo.sp_AD01_QuanLyTaiKhoan
+    @HanhDong       VARCHAR(20) = 'LIST', -- LIST | CREATE | UPDATE_ROLE | TOGGLE_STATUS
+    @MaTK           VARCHAR(10) = NULL,
+    @TenDangNhap    VARCHAR(50) = NULL,
+    @MatKhau        VARCHAR(255) = NULL,
+    @VaiTro         NVARCHAR(30) = NULL,
+    @MaNV           VARCHAR(10) = NULL,
+    @TrangThai      NVARCHAR(20) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'CREATE'
+    BEGIN
+        IF EXISTS (SELECT 1 FROM dbo.TAI_KHOAN WHERE TenDangNhap = @TenDangNhap)
+        BEGIN
+            RAISERROR(N'Tên đăng nhập đã tồn tại.', 16, 1);
+            RETURN;
+        END
+        IF EXISTS (SELECT 1 FROM dbo.TAI_KHOAN WHERE MaNV = @MaNV AND @MaNV IS NOT NULL)
+        BEGIN
+            RAISERROR(N'Nhân viên này đã được cấp tài khoản đăng nhập.', 16, 1);
+            RETURN;
+        END
+
+        DECLARE @NextNum INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaTK, 3, 8) AS INT)) FROM dbo.TAI_KHOAN WHERE MaTK LIKE 'TK%'), 0) + 1;
+        DECLARE @NewMaTK VARCHAR(10) = 'TK' + RIGHT('00' + CAST(@NextNum AS VARCHAR(5)), CASE WHEN @NextNum >= 100 THEN 3 ELSE 2 END);
+
+        INSERT INTO dbo.TAI_KHOAN (MaTK, TenDangNhap, MatKhau, VaiTro, MaNV, MaKH, TrangThai)
+        VALUES (@NewMaTK, @TenDangNhap, ISNULL(@MatKhau, '123456'), @VaiTro, @MaNV, NULL, N'Hoạt động');
+    END
+    ELSE IF @HanhDong = 'UPDATE_ROLE'
+    BEGIN
+        UPDATE dbo.TAI_KHOAN
+        SET VaiTro = ISNULL(@VaiTro, VaiTro),
+            MatKhau = CASE WHEN ISNULL(@MatKhau, '') <> '' THEN @MatKhau ELSE MatKhau END
+        WHERE MaTK = @MaTK;
+    END
+    ELSE IF @HanhDong = 'TOGGLE_STATUS'
+    BEGIN
+        UPDATE dbo.TAI_KHOAN
+        SET TrangThai = ISNULL(@TrangThai, CASE WHEN TrangThai = N'Hoạt động' THEN N'Khóa' ELSE N'Hoạt động' END)
+        WHERE MaTK = @MaTK;
+    END
+
+    SELECT
+        tk.MaTK, tk.TenDangNhap, tk.VaiTro, tk.TrangThai,
+        tk.MaNV, tk.MaKH,
+        COALESCE(nv.HoTen, kh.HoTen) AS HoTenChuSoHuu,
+        nv.ChucVu, nv.MaCumRap, cr.TenCumRap,
+        kh.LoaiThe
+    FROM dbo.TAI_KHOAN tk
+    LEFT JOIN dbo.NHAN_VIEN nv ON tk.MaNV = nv.MaNV
+    LEFT JOIN dbo.CUM_RAP cr ON nv.MaCumRap = cr.MaCumRap
+    LEFT JOIN dbo.KHACH_HANG kh ON tk.MaKH = kh.MaKH
+    ORDER BY tk.MaTK ASC;
+END;
+GO
+
+-- AD02: Thiết lập tham số vận hành chung
+CREATE OR ALTER PROCEDURE dbo.sp_AD02_QuanLyThamSoHeThong
+    @HanhDong   VARCHAR(20) = 'LIST', -- LIST | UPDATE
+    @TenThamSo  VARCHAR(50) = NULL,
+    @GiaTri     NVARCHAR(100) = NULL,
+    @MoTa       NVARCHAR(255) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @HanhDong = 'UPDATE'
+    BEGIN
+        IF TRY_CAST(@GiaTri AS DECIMAL(12,2)) IS NULL OR TRY_CAST(@GiaTri AS DECIMAL(12,2)) < 0
+        BEGIN
+            RAISERROR(N'Giá trị tham số vận hành phải là số không âm hợp lệ.', 16, 1);
+            RETURN;
+        END
+        UPDATE dbo.THAM_SO_HE_THONG
+        SET GiaTri = @GiaTri,
+            MoTa = ISNULL(@MoTa, MoTa)
+        WHERE TenThamSo = @TenThamSo;
+    END
+
+    SELECT TenThamSo, GiaTri, DonVi, MoTa
+    FROM dbo.THAM_SO_HE_THONG
+    ORDER BY TenThamSo;
+END;
+GO
+
+-- AD03: Thiết lập bảng giá vé quy chuẩn
+CREATE OR ALTER PROCEDURE dbo.sp_AD03_QuanLyBangGiaChuan
+    @HanhDong   VARCHAR(20) = 'LIST', -- LIST | UPSERT
+    @MaGia      VARCHAR(10) = NULL,
+    @LoaiPhong  NVARCHAR(20) = NULL,
+    @KhungGio   NVARCHAR(20) = NULL,
+    @LoaiNgay   NVARCHAR(20) = NULL,
+    @LoaiGhe    NVARCHAR(20) = NULL,
+    @GiaVe      DECIMAL(10, 2) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'UPSERT'
+    BEGIN
+        IF @GiaVe IS NULL OR @GiaVe <= 0
+        BEGIN
+            RAISERROR(N'Đơn giá vé chuẩn phải lớn hơn 0.', 16, 1);
+            RETURN;
+        END
+
+        IF @MaGia IS NOT NULL AND EXISTS (SELECT 1 FROM dbo.BANG_GIA_CHUAN WHERE MaGia = @MaGia)
+        BEGIN
+            UPDATE dbo.BANG_GIA_CHUAN SET GiaVe = @GiaVe WHERE MaGia = @MaGia;
+        END
+        ELSE IF EXISTS (
+            SELECT 1 FROM dbo.BANG_GIA_CHUAN
+            WHERE LoaiPhong = @LoaiPhong AND KhungGio = @KhungGio AND LoaiNgay = @LoaiNgay AND LoaiGhe = @LoaiGhe
+        )
+        BEGIN
+            UPDATE dbo.BANG_GIA_CHUAN
+            SET GiaVe = @GiaVe
+            WHERE LoaiPhong = @LoaiPhong AND KhungGio = @KhungGio AND LoaiNgay = @LoaiNgay AND LoaiGhe = @LoaiGhe;
+        END
+        ELSE
+        BEGIN
+            DECLARE @NextBG INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaGia, 3, 8) AS INT)) FROM dbo.BANG_GIA_CHUAN WHERE MaGia LIKE 'BG%'), 0) + 1;
+            DECLARE @NewMaGia VARCHAR(10) = 'BG' + RIGHT('00' + CAST(@NextBG AS VARCHAR(5)), CASE WHEN @NextBG >= 100 THEN 3 ELSE 2 END);
+            INSERT INTO dbo.BANG_GIA_CHUAN (MaGia, LoaiPhong, KhungGio, LoaiNgay, LoaiGhe, GiaVe)
+            VALUES (@NewMaGia, @LoaiPhong, @KhungGio, @LoaiNgay, @LoaiGhe, @GiaVe);
+        END
+    END
+
+    SELECT MaGia, LoaiPhong, KhungGio, LoaiNgay, LoaiGhe, GiaVe
+    FROM dbo.BANG_GIA_CHUAN
+    ORDER BY LoaiPhong, KhungGio, LoaiNgay, LoaiGhe;
+END;
+GO
 
 -- ============================================================================
 -- 3. PHÂN HỆ NHÂN VIÊN QUẢN LÝ (QL01 - QL09)
