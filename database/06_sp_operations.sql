@@ -444,8 +444,506 @@ GO
 
 -- ============================================================================
 -- 5. PHÂN HỆ KHÁCH HÀNG ONLINE (KH01, KH02, KH03, KH04)
--- [PENDING - Task 19 / T-SP-07 - Hoàng Lê Đăng Khoa]
 -- ============================================================================
+
+-- KH01: Đăng ký tài khoản khách hàng hội viên mới
+CREATE OR ALTER PROCEDURE dbo.sp_KH01_DangKyKhachHang
+    @TenDangNhap    VARCHAR(50),
+    @MatKhau        VARCHAR(255),
+    @HoTen          NVARCHAR(100),
+    @SoDienThoai    VARCHAR(15),
+    @Email          VARCHAR(100) = NULL,
+    @LoaiThe        NVARCHAR(30) = N'Thường'
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF EXISTS (SELECT 1 FROM dbo.TAI_KHOAN WHERE TenDangNhap = @TenDangNhap)
+    BEGIN
+        RAISERROR(N'Tên đăng nhập này đã được sử dụng.', 16, 1);
+        RETURN;
+    END
+
+    BEGIN TRAN;
+    DECLARE @NextKH INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaKH, 3, 8) AS INT)) FROM dbo.KHACH_HANG WHERE MaKH LIKE 'KH%'), 0) + 1;
+    DECLARE @NewMaKH VARCHAR(10) = 'KH' + RIGHT('00' + CAST(@NextKH AS VARCHAR(5)), CASE WHEN @NextKH >= 100 THEN 3 ELSE 2 END);
+
+    INSERT INTO dbo.KHACH_HANG (MaKH, HoTen, SoDienThoai, Email, LoaiThe, DiemTichLuy)
+    VALUES (@NewMaKH, @HoTen, @SoDienThoai, @Email, ISNULL(@LoaiThe, N'Thường'), 0);
+
+    DECLARE @NextTK INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaTK, 3, 8) AS INT)) FROM dbo.TAI_KHOAN WHERE MaTK LIKE 'TK%'), 0) + 1;
+    DECLARE @NewMaTK VARCHAR(10) = 'TK' + RIGHT('00' + CAST(@NextTK AS VARCHAR(5)), CASE WHEN @NextTK >= 100 THEN 3 ELSE 2 END);
+
+    INSERT INTO dbo.TAI_KHOAN (MaTK, TenDangNhap, MatKhau, VaiTro, MaNV, MaKH, TrangThai)
+    VALUES (@NewMaTK, @TenDangNhap, @MatKhau, N'Khách hàng', NULL, @NewMaKH, N'Hoạt động');
+    COMMIT TRAN;
+
+    EXEC dbo.sp_ALL01_DangNhap @TenDangNhap = @TenDangNhap, @MatKhau = @MatKhau;
+END;
+GO
+
+-- KH02: Giữ ghế tạm thời 10 phút khi đặt vé Online (kiểm tra <= 6 vé/ngày & trước giờ chiếu >= 15 phút - RB_01, RB_02)
+CREATE OR ALTER PROCEDURE dbo.sp_KH02_GiuGheTamOnline
+    @MaTK               VARCHAR(10),
+    @MaSuat             VARCHAR(10),
+    @DanhSachGheJSON    NVARCHAR(MAX) -- JSON array: ["P04_D06", "P04_D07"]
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+
+    BEGIN TRAN;
+    BEGIN TRY
+        DECLARE @MaKH VARCHAR(10);
+        SELECT @MaKH = MaKH FROM dbo.TAI_KHOAN WHERE MaTK = @MaTK AND TrangThai = N'Hoạt động';
+        IF @MaKH IS NULL
+            RAISERROR(N'Tài khoản khách hàng không hợp lệ.', 16, 1);
+
+        -- Đọc tham số từ THAM_SO_HE_THONG
+        DECLARE @SoPhutGiu INT = ISNULL((SELECT TOP 1 TRY_CAST(GiaTri AS INT) FROM dbo.THAM_SO_HE_THONG WHERE TenThamSo IN ('THOI_GIAN_GIU_GHE_ONLINE', 'THOI_GIAN_GIU_GHE_PHUT')), 10);
+        DECLARE @HanMucVeNgay INT = ISNULL((SELECT TOP 1 TRY_CAST(GiaTri AS INT) FROM dbo.THAM_SO_HE_THONG WHERE TenThamSo IN ('SO_VE_TOI_DA_MOI_NGAY', 'SO_VE_TOI_DA_NGAY')), 6);
+        DECLARE @DatTruocPhut INT = ISNULL((SELECT TOP 1 TRY_CAST(GiaTri AS INT) FROM dbo.THAM_SO_HE_THONG WHERE TenThamSo IN ('THOI_GIAN_DAT_TRUOC_TOI_THIEU', 'THOI_GIAN_DONG_DAT_VE_PHUT')), 15);
+
+        DECLARE @NgayChieu DATE, @GioBatDau TIME(0), @TrangThaiSuat NVARCHAR(30);
+        SELECT @NgayChieu = NgayChieu, @GioBatDau = GioBatDau, @TrangThaiSuat = TrangThaiSuatChieu
+        FROM dbo.SUAT_CHIEU
+        WHERE MaSuat = @MaSuat;
+
+        IF @TrangThaiSuat <> N'Sắp chiếu'
+            RAISERROR(N'Suất chiếu này không ở trạng thái mở bán.', 16, 1);
+
+        DECLARE @ThoiDiemChieu DATETIME = DATEADD(SECOND, DATEDIFF(SECOND, '00:00:00', @GioBatDau), CAST(@NgayChieu AS DATETIME));
+        IF DATEDIFF(MINUTE, GETDATE(), @ThoiDiemChieu) < @DatTruocPhut
+            RAISERROR(N'Vi phạm RB_01: Phải đặt vé Online trước giờ bắt đầu suất chiếu ít nhất 15 phút.', 16, 1);
+
+        DECLARE @GheYeuCau TABLE (MaGhe VARCHAR(15) PRIMARY KEY);
+        INSERT INTO @GheYeuCau (MaGhe)
+        SELECT DISTINCT CAST(value AS VARCHAR(15)) FROM OPENJSON(@DanhSachGheJSON);
+
+        DECLARE @SoGheChon INT = (SELECT COUNT(*) FROM @GheYeuCau);
+        IF @SoGheChon <= 0
+            RAISERROR(N'Vui lòng chọn ít nhất 1 ghế.', 16, 1);
+
+        -- RB_01: Kiểm tra hạn mức vé đã đặt trong ngày + số ghế đang chọn <= 6
+        DECLARE @SoVeHomNay INT = (
+            SELECT COUNT(*)
+            FROM dbo.VE_XEM_PHIM v
+            INNER JOIN dbo.HOA_DON hd ON v.MaHD = hd.MaHD
+            WHERE hd.MaKH = @MaKH
+              AND hd.KenhBan = N'Online'
+              AND CAST(hd.NgayGioLap AS DATE) = CAST(GETDATE() AS DATE)
+              AND v.TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé')
+        );
+
+        IF (@SoVeHomNay + @SoGheChon) > @HanMucVeNgay
+            RAISERROR(N'Vi phạm RB_01: Vượt quá hạn mức tối đa 6 vé/ngày cho một tài khoản khách hàng.', 16, 1);
+
+        -- Khóa cập nhật tuần tự theo thứ tự tăng dần MaGhe (Ordering Elements chống Cycle Deadlock + UPDLOCK chống Lost Update)
+        DECLARE @CurGhe VARCHAR(15), @CurTT NVARCHAR(30), @CurTK VARCHAR(10), @CurHan DATETIME;
+        DECLARE curGhe CURSOR LOCAL FAST_FORWARD FOR SELECT MaGhe FROM @GheYeuCau ORDER BY MaGhe ASC;
+        OPEN curGhe;
+        FETCH NEXT FROM curGhe INTO @CurGhe;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SELECT @CurTT = TrangThai, @CurTK = MaTK_GiuCho, @CurHan = HanGiuCho
+            FROM dbo.CHI_TIET_SUAT_GHE WITH (UPDLOCK, ROWLOCK)
+            WHERE MaSuat = @MaSuat AND MaGhe = @CurGhe;
+
+            -- Nếu ghế quá hạn giữ chỗ thì coi như trống, ngược lại nếu người khác đang giữ hoặc đã bán/bảo trì thì từ chối
+            IF @CurTT IS NULL
+                RAISERROR(N'Ghế chọn không thuộc suất chiếu này.', 16, 1);
+
+            IF @CurTT IN (N'Đã bán', N'Bảo trì')
+               OR (@CurTT = N'Đang giữ chỗ' AND @CurTK <> @MaTK AND @CurHan >= GETDATE())
+            BEGIN
+                DECLARE @MsgGhe NVARCHAR(200) = N'Ghế ' + @CurGhe + N' hiện không còn trống (' + @CurTT + N').';
+                RAISERROR(@MsgGhe, 16, 1);
+            END
+
+            UPDATE dbo.CHI_TIET_SUAT_GHE
+            SET TrangThai = N'Đang giữ chỗ',
+                ThoiDiemGiuCho = GETDATE(),
+                HanGiuCho = DATEADD(MINUTE, @SoPhutGiu, GETDATE()),
+                MaTK_GiuCho = @MaTK
+            WHERE MaSuat = @MaSuat AND MaGhe = @CurGhe;
+
+            FETCH NEXT FROM curGhe INTO @CurGhe;
+        END
+        CLOSE curGhe;
+        DEALLOCATE curGhe;
+
+        COMMIT TRAN;
+        SELECT
+            @MaSuat AS MaSuat,
+            @SoGheChon AS SoGheDaGiu,
+            DATEADD(MINUTE, @SoPhutGiu, GETDATE()) AS HanGiuCho,
+            (@HanMucVeNgay - @SoVeHomNay) AS HanMucConLaiTrongNgay;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+        DECLARE @Err NVARCHAR(4000) = ERROR_MESSAGE();
+        RAISERROR(@Err, 16, 1);
+    END CATCH
+END;
+GO
+
+-- KH03: Thanh toán đặt vé Online (Ví điện tử / Thẻ -> Đã bán; Thanh toán tại quầy -> Giữ đến trước chiếu 15 phút)
+CREATE OR ALTER PROCEDURE dbo.sp_KH03_ThanhToanDatVeOnline
+    @MaTK               VARCHAR(10),
+    @MaSuat             VARCHAR(10),
+    @DanhSachGheJSON    NVARCHAR(MAX),          -- ["P04_D06", "P04_D07"]
+    @DichVuJSON         NVARCHAR(MAX) = NULL,   -- [{"MaDV":"CB01","SoLuong":1}]
+    @HinhThucThanhToan  NVARCHAR(30)            -- Ví điện tử | Thẻ | Thanh toán tại quầy
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
+
+    BEGIN TRAN;
+    BEGIN TRY
+        DECLARE @MaKH VARCHAR(10), @LoaiThe NVARCHAR(30);
+        SELECT @MaKH = kh.MaKH, @LoaiThe = kh.LoaiThe
+        FROM dbo.TAI_KHOAN tk
+        INNER JOIN dbo.KHACH_HANG kh ON tk.MaKH = kh.MaKH
+        WHERE tk.MaTK = @MaTK;
+
+        IF @MaKH IS NULL
+            RAISERROR(N'Không xác định được khách hàng.', 16, 1);
+
+        DECLARE @MaCumRap VARCHAR(10), @NgayChieu DATE, @GioBatDau TIME(0);
+        SELECT @MaCumRap = pc.MaCumRap, @NgayChieu = sc.NgayChieu, @GioBatDau = sc.GioBatDau
+        FROM dbo.SUAT_CHIEU sc
+        INNER JOIN dbo.PHONG_CHIEU pc ON sc.MaPhong = pc.MaPhong
+        WHERE sc.MaSuat = @MaSuat AND sc.TrangThaiSuatChieu = N'Sắp chiếu';
+
+        IF @MaCumRap IS NULL
+            RAISERROR(N'Suất chiếu không hợp lệ hoặc đã ngừng nhận đặt vé.', 16, 1);
+
+        DECLARE @ThoiDiemChieu DATETIME = DATEADD(SECOND, DATEDIFF(SECOND, '00:00:00', @GioBatDau), CAST(@NgayChieu AS DATETIME));
+        DECLARE @HanTaiQuayPhut INT = ISNULL((SELECT TOP 1 TRY_CAST(GiaTri AS INT) FROM dbo.THAM_SO_HE_THONG WHERE TenThamSo IN ('HAN_THANH_TOAN_TAI_QUAY', 'THOI_GIAN_DONG_DAT_VE_PHUT')), 15);
+        DECLARE @HanMucVeNgay INT = ISNULL((SELECT TOP 1 TRY_CAST(GiaTri AS INT) FROM dbo.THAM_SO_HE_THONG WHERE TenThamSo IN ('SO_VE_TOI_DA_MOI_NGAY', 'SO_VE_TOI_DA_NGAY')), 6);
+
+        IF DATEDIFF(MINUTE, GETDATE(), @ThoiDiemChieu) < @HanTaiQuayPhut
+            RAISERROR(N'Vi phạm RB_01: Đã sát giờ chiếu (dưới 15 phút), không thể đặt vé Online.', 16, 1);
+
+        DECLARE @GheDat TABLE (MaGhe VARCHAR(15) PRIMARY KEY, GiaVe DECIMAL(10,2));
+        INSERT INTO @GheDat (MaGhe, GiaVe)
+        SELECT DISTINCT CAST(j.value AS VARCHAR(15)), 0
+        FROM OPENJSON(@DanhSachGheJSON) j;
+
+        DECLARE @SoGhe INT = (SELECT COUNT(*) FROM @GheDat);
+        DECLARE @SoVeDaDat INT = (
+            SELECT COUNT(*)
+            FROM dbo.VE_XEM_PHIM v
+            INNER JOIN dbo.HOA_DON hd ON v.MaHD = hd.MaHD
+            WHERE hd.MaKH = @MaKH AND hd.KenhBan = N'Online'
+              AND CAST(hd.NgayGioLap AS DATE) = CAST(GETDATE() AS DATE)
+              AND v.TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé')
+        );
+        IF (@SoVeDaDat + @SoGhe) > @HanMucVeNgay
+            RAISERROR(N'Vi phạm RB_01: Quá hạn mức 6 vé/ngày trên tài khoản.', 16, 1);
+
+        -- Khóa ghế theo thứ tự MaGhe ASC
+        DECLARE @G VARCHAR(15), @TT NVARCHAR(30), @TK VARCHAR(10), @Han DATETIME, @Gia DECIMAL(10,2);
+        DECLARE cur CURSOR LOCAL FAST_FORWARD FOR SELECT MaGhe FROM @GheDat ORDER BY MaGhe ASC;
+        OPEN cur;
+        FETCH NEXT FROM cur INTO @G;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SELECT @TT = TrangThai, @TK = MaTK_GiuCho, @Han = HanGiuCho, @Gia = GiaVe
+            FROM dbo.CHI_TIET_SUAT_GHE WITH (UPDLOCK, ROWLOCK)
+            WHERE MaSuat = @MaSuat AND MaGhe = @G;
+
+            IF @TT IN (N'Đã bán', N'Bảo trì')
+               OR (@TT = N'Đang giữ chỗ' AND ISNULL(@TK, '') <> @MaTK AND @Han >= GETDATE())
+            BEGIN
+                DECLARE @ErrSeat NVARCHAR(200) = N'Ghế ' + @G + N' đã có người đặt hoặc không khả dụng.';
+                RAISERROR(@ErrSeat, 16, 1);
+            END
+
+            UPDATE @GheDat SET GiaVe = @Gia WHERE MaGhe = @G;
+            FETCH NEXT FROM cur INTO @G;
+        END
+        CLOSE cur;
+        DEALLOCATE cur;
+
+        -- Áp dụng ưu đãi hạng thẻ hội viên (Thường 0%, Thành viên 5%, HSSV 10%, VIP 20%)
+        DECLARE @PhanTramGiam DECIMAL(5,2) = CASE @LoaiThe
+            WHEN N'VIP' THEN 20
+            WHEN N'Học sinh/Sinh viên' THEN 10
+            WHEN N'Thành viên' THEN 5
+            ELSE 0
+        END;
+
+        DECLARE @TongTienVe DECIMAL(12,2) = ISNULL((SELECT SUM(GiaVe) FROM @GheDat), 0);
+        DECLARE @TongTienDV DECIMAL(12,2) = 0;
+
+        -- Kiểm tra & trừ tồn kho dịch vụ kèm theo (theo thứ tự MaDV ASC)
+        DECLARE @DVDat TABLE (MaDV VARCHAR(10) PRIMARY KEY, SoLuong INT, DonGia DECIMAL(10,2));
+        IF ISJSON(@DichVuJSON) = 1
+        BEGIN
+            INSERT INTO @DVDat (MaDV, SoLuong, DonGia)
+            SELECT
+                CAST(JSON_VALUE(value, '$.MaDV') AS VARCHAR(10)),
+                CAST(JSON_VALUE(value, '$.SoLuong') AS INT),
+                0
+            FROM OPENJSON(@DichVuJSON)
+            WHERE CAST(JSON_VALUE(value, '$.SoLuong') AS INT) > 0;
+
+            DECLARE @CurDV VARCHAR(10), @CurSL INT, @Ton INT, @GiaDV DECIMAL(10,2);
+            DECLARE curDV CURSOR LOCAL FAST_FORWARD FOR SELECT MaDV, SoLuong FROM @DVDat ORDER BY MaDV ASC;
+            OPEN curDV;
+            FETCH NEXT FROM curDV INTO @CurDV, @CurSL;
+            WHILE @@FETCH_STATUS = 0
+            BEGIN
+                SELECT @GiaDV = DonGia FROM dbo.DICH_VU WHERE MaDV = @CurDV AND TrangThai = N'Đang bán';
+                SELECT @Ton = SoLuongTon FROM dbo.TON_KHO_CUM_RAP WITH (UPDLOCK, ROWLOCK) WHERE MaCumRap = @MaCumRap AND MaDV = @CurDV;
+
+                IF @GiaDV IS NULL OR ISNULL(@Ton, 0) < @CurSL
+                BEGIN
+                    DECLARE @ErrTon NVARCHAR(200) = N'Vi phạm RB_07: Sản phẩm ' + @CurDV + N' không đủ số lượng tồn kho tại cụm rạp.';
+                    RAISERROR(@ErrTon, 16, 1);
+                END
+
+                UPDATE dbo.TON_KHO_CUM_RAP
+                SET SoLuongTon = SoLuongTon - @CurSL, NgayCapNhat = GETDATE()
+                WHERE MaCumRap = @MaCumRap AND MaDV = @CurDV;
+
+                UPDATE @DVDat SET DonGia = @GiaDV WHERE MaDV = @CurDV;
+                FETCH NEXT FROM curDV INTO @CurDV, @CurSL;
+            END
+            CLOSE curDV;
+            DEALLOCATE curDV;
+
+            SELECT @TongTienDV = ISNULL(SUM(SoLuong * DonGia), 0) FROM @DVDat;
+        END
+
+        DECLARE @TongThanhToan DECIMAL(12,2) = ROUND(@TongTienVe * (1.0 - @PhanTramGiam / 100.0) + @TongTienDV, 0);
+        DECLARE @LaTaiQuay BIT = CASE WHEN @HinhThucThanhToan = N'Thanh toán tại quầy' THEN 1 ELSE 0 END;
+
+        DECLARE @NextHD INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaHD, 3, 10) AS INT)) FROM dbo.HOA_DON WHERE MaHD LIKE 'HD%'), 2611050) + 1;
+        DECLARE @NewMaHD VARCHAR(12) = 'HD' + CAST(@NextHD AS VARCHAR(10));
+
+        INSERT INTO dbo.HOA_DON (MaHD, MaKH, MaNV_Lap, MaNV_ThuNgan, NgayGioLap, KenhBan, HinhThucThanhToan, TongTienVe, TongTienDichVu, PhanTramGiamGia, TongThanhToan, TrangThai)
+        VALUES (
+            @NewMaHD, @MaKH, NULL, NULL, GETDATE(), N'Online', @HinhThucThanhToan,
+            @TongTienVe, @TongTienDV, @PhanTramGiam, @TongThanhToan,
+            CASE WHEN @LaTaiQuay = 1 THEN N'Chờ thanh toán' ELSE N'Đã thanh toán' END
+        );
+
+        -- Sinh các vé xem phim & cập nhật trạng thái ghế
+        DECLARE @NextVE INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaVe, 3, 10) AS INT)) FROM dbo.VE_XEM_PHIM WHERE MaVe LIKE 'VE%'), 2611100);
+        INSERT INTO dbo.VE_XEM_PHIM (MaVe, MaHD, MaSuat, MaGhe, GiaVeGoc, TrangThaiVe, TienHoanTra, NgayGioInVe)
+        SELECT
+            'VE' + CAST(@NextVE + ROW_NUMBER() OVER (ORDER BY MaGhe) AS VARCHAR(10)),
+            @NewMaHD, @MaSuat, MaGhe, GiaVe,
+            CASE WHEN @LaTaiQuay = 1 THEN N'Giữ chỗ tại quầy' ELSE N'Đã thanh toán' END,
+            0, NULL
+        FROM @GheDat;
+
+        IF @LaTaiQuay = 1
+        BEGIN
+            UPDATE ctsg
+            SET ctsg.TrangThai = N'Đang giữ chỗ',
+                ctsg.ThoiDiemGiuCho = GETDATE(),
+                ctsg.HanGiuCho = DATEADD(MINUTE, -@HanTaiQuayPhut, @ThoiDiemChieu),
+                ctsg.MaTK_GiuCho = @MaTK
+            FROM dbo.CHI_TIET_SUAT_GHE ctsg
+            INNER JOIN @GheDat gd ON ctsg.MaGhe = gd.MaGhe
+            WHERE ctsg.MaSuat = @MaSuat;
+        END
+        ELSE
+        BEGIN
+            UPDATE ctsg
+            SET ctsg.TrangThai = N'Đã bán',
+                ctsg.ThoiDiemGiuCho = NULL,
+                ctsg.HanGiuCho = NULL,
+                ctsg.MaTK_GiuCho = NULL
+            FROM dbo.CHI_TIET_SUAT_GHE ctsg
+            INNER JOIN @GheDat gd ON ctsg.MaGhe = gd.MaGhe
+            WHERE ctsg.MaSuat = @MaSuat;
+
+            UPDATE dbo.KHACH_HANG
+            SET DiemTichLuy = DiemTichLuy + CAST(@TongThanhToan / 10000 AS INT)
+            WHERE MaKH = @MaKH;
+        END
+
+        IF EXISTS (SELECT 1 FROM @DVDat)
+        BEGIN
+            INSERT INTO dbo.CHI_TIET_HOA_DON_DV (MaHD, MaDV, MaNV_PhucVu, SoLuong, DonGia, ThanhTien)
+            SELECT @NewMaHD, MaDV, NULL, SoLuong, DonGia, SoLuong * DonGia
+            FROM @DVDat;
+        END
+
+        COMMIT TRAN;
+        SELECT @NewMaHD AS MaHD, @TongThanhToan AS TongThanhToan, @HinhThucThanhToan AS HinhThucThanhToan;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+        DECLARE @Err NVARCHAR(4000) = ERROR_MESSAGE();
+        RAISERROR(@Err, 16, 1);
+    END CATCH
+END;
+GO
+
+-- KH04: Quản lý vé của tôi, Hủy vé Online (hoàn 80% / phạt 100% - RB_04) & Đổi suất vé sự cố
+CREATE OR ALTER PROCEDURE dbo.sp_KH04_QuanLyVaHuyVeOnline
+    @MaTK           VARCHAR(10),
+    @HanhDong       VARCHAR(20) = 'LIST', -- LIST | HUY_VE | DOI_SUAT
+    @MaVe           VARCHAR(12) = NULL,
+    @MaSuatMoi      VARCHAR(10) = NULL,
+    @MaGheMoi       VARCHAR(15) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @MaKH VARCHAR(10);
+    SELECT @MaKH = MaKH FROM dbo.TAI_KHOAN WHERE MaTK = @MaTK;
+
+    BEGIN TRY
+        IF @HanhDong = 'HUY_VE'
+        BEGIN
+            BEGIN TRAN;
+            DECLARE @MaHD VARCHAR(12), @MaSuat VARCHAR(10), @MaGhe VARCHAR(15), @GiaVeGoc DECIMAL(10,2),
+                    @TrangThaiVe NVARCHAR(30), @PhanTramGiam DECIMAL(5,2), @NgayChieu DATE, @GioBatDau TIME(0);
+
+            SELECT
+                @MaHD = v.MaHD, @MaSuat = v.MaSuat, @MaGhe = v.MaGhe,
+                @GiaVeGoc = v.GiaVeGoc, @TrangThaiVe = v.TrangThaiVe,
+                @PhanTramGiam = hd.PhanTramGiamGia,
+                @NgayChieu = sc.NgayChieu, @GioBatDau = sc.GioBatDau
+            FROM dbo.VE_XEM_PHIM v WITH (UPDLOCK, ROWLOCK)
+            INNER JOIN dbo.HOA_DON hd ON v.MaHD = hd.MaHD
+            INNER JOIN dbo.SUAT_CHIEU sc ON v.MaSuat = sc.MaSuat
+            WHERE v.MaVe = @MaVe AND hd.MaKH = @MaKH;
+
+            IF @MaHD IS NULL
+                RAISERROR(N'Không tìm thấy vé thuộc tài khoản của bạn.', 16, 1);
+
+            IF @TrangThaiVe NOT IN (N'Đã thanh toán', N'Giữ chỗ tại quầy', N'Chờ hoàn tiền/Đổi suất')
+                RAISERROR(N'Vé này đã in tại quầy hoặc đã hủy trước đó.', 16, 1);
+
+            DECLARE @SoGioHoan INT = ISNULL((SELECT TOP 1 TRY_CAST(GiaTri AS INT) FROM dbo.THAM_SO_HE_THONG WHERE TenThamSo = 'SO_GIO_HUY_VE_HOAN_TIEN'), 2);
+            DECLARE @TyLeHoan DECIMAL(5,2) = ISNULL((SELECT TOP 1 TRY_CAST(GiaTri AS DECIMAL(5,2)) FROM dbo.THAM_SO_HE_THONG WHERE TenThamSo IN ('TY_LE_HOAN_TIEN_HUY_VE', 'TY_LE_HOAN_TIEN_PHAN_TRAM')), 80);
+
+            DECLARE @ThoiDiemChieu DATETIME = DATEADD(SECOND, DATEDIFF(SECOND, '00:00:00', @GioBatDau), CAST(@NgayChieu AS DATETIME));
+            DECLARE @SoPhutConLai INT = DATEDIFF(MINUTE, GETDATE(), @ThoiDiemChieu);
+            DECLARE @TienHoan DECIMAL(10,2) = 0;
+            DECLARE @TTVeMoi NVARCHAR(30);
+
+            IF @TrangThaiVe = N'Chờ hoàn tiền/Đổi suất'
+            BEGIN
+                SET @TienHoan = ROUND(@GiaVeGoc * (1.0 - @PhanTramGiam / 100.0), 0);
+                SET @TTVeMoi = N'Hủy - Hoàn 80%'; -- dùng miền giá trị CK14 cho vé đã hoàn
+                UPDATE dbo.HOA_DON SET TrangThai = N'Đã hoàn tiền' WHERE MaHD = @MaHD;
+            END
+            ELSE IF @TrangThaiVe = N'Giữ chỗ tại quầy'
+            BEGIN
+                SET @TienHoan = 0;
+                SET @TTVeMoi = N'Hủy - Phạt 100%';
+            END
+            ELSE IF @SoPhutConLai >= (@SoGioHoan * 60)
+            BEGIN
+                SET @TienHoan = ROUND(@GiaVeGoc * (1.0 - @PhanTramGiam / 100.0) * (@TyLeHoan / 100.0), 0);
+                SET @TTVeMoi = N'Hủy - Hoàn 80%';
+            END
+            ELSE
+            BEGIN
+                SET @TienHoan = 0;
+                SET @TTVeMoi = N'Hủy - Phạt 100%';
+            END
+
+            UPDATE dbo.VE_XEM_PHIM
+            SET TrangThaiVe = @TTVeMoi,
+                TienHoanTra = @TienHoan
+            WHERE MaVe = @MaVe;
+
+            -- Trả ghế về Trống
+            UPDATE dbo.CHI_TIET_SUAT_GHE
+            SET TrangThai = CASE WHEN TrangThai = N'Bảo trì' THEN N'Bảo trì' ELSE N'Trống' END,
+                ThoiDiemGiuCho = NULL,
+                HanGiuCho = NULL,
+                MaTK_GiuCho = NULL
+            WHERE MaSuat = @MaSuat AND MaGhe = @MaGhe;
+
+            -- Nếu mọi vé trong hóa đơn đều đã hủy thì cập nhật trạng thái hóa đơn
+            IF NOT EXISTS (
+                SELECT 1 FROM dbo.VE_XEM_PHIM
+                WHERE MaHD = @MaHD AND TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé', N'Chờ hoàn tiền/Đổi suất')
+            )
+            BEGIN
+                UPDATE dbo.HOA_DON
+                SET TrangThai = CASE WHEN @TienHoan > 0 THEN N'Đã hoàn tiền' ELSE N'Đã hủy' END
+                WHERE MaHD = @MaHD;
+            END
+
+            COMMIT TRAN;
+        END
+        ELSE IF @HanhDong = 'DOI_SUAT'
+        BEGIN
+            BEGIN TRAN;
+            IF NOT EXISTS (
+                SELECT 1 FROM dbo.VE_XEM_PHIM v
+                INNER JOIN dbo.HOA_DON hd ON v.MaHD = hd.MaHD
+                WHERE v.MaVe = @MaVe AND hd.MaKH = @MaKH AND v.TrangThaiVe = N'Chờ hoàn tiền/Đổi suất'
+            )
+                RAISERROR(N'Chỉ các vé thuộc suất chiếu gặp sự cố mới được đổi suất trực tuyến.', 16, 1);
+
+            IF NOT EXISTS (
+                SELECT 1 FROM dbo.CHI_TIET_SUAT_GHE WITH (UPDLOCK, ROWLOCK)
+                WHERE MaSuat = @MaSuatMoi AND MaGhe = @MaGheMoi AND TrangThai = N'Trống'
+            )
+                RAISERROR(N'Ghế mới chọn ở suất thay thế không còn trống.', 16, 1);
+
+            UPDATE dbo.CHI_TIET_SUAT_GHE
+            SET TrangThai = N'Đã bán', ThoiDiemGiuCho = NULL, HanGiuCho = NULL, MaTK_GiuCho = NULL
+            WHERE MaSuat = @MaSuatMoi AND MaGhe = @MaGheMoi;
+
+            UPDATE dbo.VE_XEM_PHIM
+            SET MaSuat = @MaSuatMoi,
+                MaGhe = @MaGheMoi,
+                TrangThaiVe = N'Đã thanh toán',
+                TienHoanTra = 0
+            WHERE MaVe = @MaVe;
+
+            UPDATE hd
+            SET hd.TrangThai = N'Đã thanh toán'
+            FROM dbo.HOA_DON hd
+            INNER JOIN dbo.VE_XEM_PHIM v ON hd.MaHD = v.MaHD
+            WHERE v.MaVe = @MaVe;
+            COMMIT TRAN;
+        END
+
+        SELECT
+            v.MaVe, v.MaHD, hd.NgayGioLap, hd.KenhBan, hd.HinhThucThanhToan, hd.PhanTramGiamGia,
+            v.MaSuat, p.TenPhim, pc.TenPhong, pc.LoaiPhong, cr.TenCumRap,
+            sc.NgayChieu, CONVERT(VARCHAR(5), sc.GioBatDau, 108) AS GioBatDau,
+            v.MaGhe, v.GiaVeGoc, v.TrangThaiVe, v.TienHoanTra,
+            DATEDIFF(
+                MINUTE,
+                GETDATE(),
+                DATEADD(SECOND, DATEDIFF(SECOND, '00:00:00', sc.GioBatDau), CAST(sc.NgayChieu AS DATETIME))
+            ) AS SoPhutTruocChieu
+        FROM dbo.VE_XEM_PHIM v
+        INNER JOIN dbo.HOA_DON hd ON v.MaHD = hd.MaHD
+        INNER JOIN dbo.SUAT_CHIEU sc ON v.MaSuat = sc.MaSuat
+        INNER JOIN dbo.PHIM p ON sc.MaPhim = p.MaPhim
+        INNER JOIN dbo.PHONG_CHIEU pc ON sc.MaPhong = pc.MaPhong
+        INNER JOIN dbo.CUM_RAP cr ON pc.MaCumRap = cr.MaCumRap
+        WHERE hd.MaKH = @MaKH
+        ORDER BY hd.NgayGioLap DESC, v.MaVe ASC;
+    END TRY
+    BEGIN CATCH
+        IF @@TRANCOUNT > 0 ROLLBACK TRAN;
+        DECLARE @Err NVARCHAR(4000) = ERROR_MESSAGE();
+        RAISERROR(@Err, 16, 1);
+    END CATCH
+END;
+GO
 
 -- ============================================================================
 -- 6. PHÂN HỆ BÁN VÉ, THU NGÂN TẠI QUẦY, DỊCH VỤ & SCHEDULER (BV01, TN01, DV01-02, SYS01-02)
