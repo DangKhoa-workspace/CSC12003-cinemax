@@ -372,8 +372,75 @@ GO
 
 -- ============================================================================
 -- 4. PHÂN HỆ NHÂN VIÊN KỸ THUẬT (KT01, KT02)
--- [PENDING - Task 18 / T-SP-06 - Hoàng Lê Đăng Khoa]
 -- ============================================================================
+
+-- KT01: Kiểm tra & cập nhật trạng thái phòng chiếu trước giờ chiếu 15 phút
+CREATE OR ALTER PROCEDURE dbo.sp_KT01_KiemTraPhongChieu
+    @MaPhong        VARCHAR(10),
+    @MaNV_KyThuat   VARCHAR(10),
+    @TrangThaiPhong NVARCHAR(30), -- Sẵn sàng | Đang dọn dẹp | Bảo trì
+    @LoaiHangMuc    NVARCHAR(50),
+    @TinhTrang      NVARCHAR(100),
+    @BienPhapXuLy   NVARCHAR(255) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    BEGIN TRAN;
+    UPDATE dbo.PHONG_CHIEU WITH (UPDLOCK, ROWLOCK)
+    SET TrangThai = @TrangThaiPhong
+    WHERE MaPhong = @MaPhong;
+
+    DECLARE @NextBT INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaBaoTri, 3, 10) AS INT)) FROM dbo.LICH_SU_BAO_TRI_PHONG WHERE MaBaoTri LIKE 'BT%'), 0) + 1;
+    DECLARE @NewMaBT VARCHAR(12) = 'BT' + RIGHT('000' + CAST(@NextBT AS VARCHAR(8)), 3);
+
+    INSERT INTO dbo.LICH_SU_BAO_TRI_PHONG (MaBaoTri, MaPhong, MaGhe, MaNV_KyThuat, ThoiDiemKiemTra, LoaiHangMuc, TinhTrang, BienPhapXuLy)
+    VALUES (@NewMaBT, @MaPhong, NULL, @MaNV_KyThuat, GETDATE(), @LoaiHangMuc, @TinhTrang, @BienPhapXuLy);
+    COMMIT TRAN;
+
+    SELECT @NewMaBT AS MaBaoTri, @MaPhong AS MaPhong, @TrangThaiPhong AS TrangThaiMoi;
+END;
+GO
+
+-- KT02: Bảo trì ghế ngồi (kích hoạt Trigger TRG_RB05_CapNhatBaoTriGhe khóa/mở các suất chiếu tương lai)
+CREATE OR ALTER PROCEDURE dbo.sp_KT02_BaoTriGheNgoi
+    @MaGhe              VARCHAR(15),
+    @MaNV_KyThuat       VARCHAR(10),
+    @TrangThaiGheMoi    NVARCHAR(30), -- Bảo trì | Hoạt động
+    @TinhTrang          NVARCHAR(100),
+    @BienPhapXuLy       NVARCHAR(255) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @MaPhong VARCHAR(10);
+    SELECT @MaPhong = MaPhong FROM dbo.GHE WHERE MaGhe = @MaGhe;
+    IF @MaPhong IS NULL
+    BEGIN
+        RAISERROR(N'Không tìm thấy ghế vật lý.', 16, 1);
+        RETURN;
+    END
+
+    BEGIN TRAN;
+    UPDATE dbo.GHE WITH (UPDLOCK, ROWLOCK)
+    SET TrangThaiGhe = @TrangThaiGheMoi
+    WHERE MaGhe = @MaGhe;
+
+    DECLARE @NextBT2 INT = ISNULL((SELECT MAX(TRY_CAST(SUBSTRING(MaBaoTri, 3, 10) AS INT)) FROM dbo.LICH_SU_BAO_TRI_PHONG WHERE MaBaoTri LIKE 'BT%'), 0) + 1;
+    DECLARE @NewMaBT2 VARCHAR(12) = 'BT' + RIGHT('000' + CAST(@NextBT2 AS VARCHAR(8)), 3);
+
+    INSERT INTO dbo.LICH_SU_BAO_TRI_PHONG (MaBaoTri, MaPhong, MaGhe, MaNV_KyThuat, ThoiDiemKiemTra, LoaiHangMuc, TinhTrang, BienPhapXuLy)
+    VALUES (@NewMaBT2, @MaPhong, @MaGhe, @MaNV_KyThuat, GETDATE(), N'Ghế ngồi', @TinhTrang, @BienPhapXuLy);
+    COMMIT TRAN;
+
+    SELECT
+        @MaGhe AS MaGhe,
+        @TrangThaiGheMoi AS TrangThaiGheMoi,
+        (SELECT COUNT(*) FROM dbo.CHI_TIET_SUAT_GHE WHERE MaGhe = @MaGhe AND TrangThai = N'Bảo trì') AS SoSuatTuongLaiBiKhoa;
+END;
+GO
 
 -- ============================================================================
 -- 5. PHÂN HỆ KHÁCH HÀNG ONLINE (KH01, KH02, KH03, KH04)
