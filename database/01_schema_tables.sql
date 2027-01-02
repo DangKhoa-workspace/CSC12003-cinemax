@@ -229,14 +229,92 @@ CREATE TABLE dbo.THAM_SO_HE_THONG (
 );
 GO
 
--- ============================================================================
--- PHẦN TIẾP THEO - TASK 08 [T-DB-03] (Người làm: Đỗ Bá Danh Lộc - 24122041)
--- Viết tiếp DDL cho 6 bảng giao dịch & dịch vụ để hoàn tất 20/20 bảng chuẩn 3NF:
---   13. dbo.HOA_DON
---   14. dbo.VE_XEM_PHIM (khai báo Composite FK_VE_SUATGHE tham chiếu MaSuat, MaGhe)
---   15. dbo.DICH_VU
---   16. dbo.CHI_TIET_COMBO
---   17. dbo.TON_KHO_CUM_RAP
---   18. dbo.CHI_TIET_HOA_DON_DV
--- (Tham chiếu kiểu dữ liệu chuẩn tại docs/THONG_NHAT_SCHEMA_VA_RANG_BUOC_DOT1_2.md)
--- ============================================================================
+-- 13. HOA_DON (Hóa đơn giao dịch tổng)
+CREATE TABLE dbo.HOA_DON (
+    MaHD                VARCHAR(12)     NOT NULL,
+    MaKH                VARCHAR(10)     NULL,
+    MaNV_Lap            VARCHAR(10)     NULL,
+    MaNV_ThuNgan        VARCHAR(10)     NULL,
+    NgayGioLap          DATETIME        NOT NULL,
+    KenhBan             NVARCHAR(20)    NOT NULL,
+    HinhThucThanhToan   NVARCHAR(30)    NOT NULL,
+    TongTienVe          DECIMAL(12, 2)  NOT NULL CONSTRAINT DF_HD_TIENVE DEFAULT (0),
+    TongTienDichVu      DECIMAL(12, 2)  NOT NULL CONSTRAINT DF_HD_TIENDV DEFAULT (0),
+    PhanTramGiamGia     DECIMAL(5, 2)   NOT NULL CONSTRAINT DF_HD_GIAM DEFAULT (0),
+    TongThanhToan       DECIMAL(12, 2)  NOT NULL CONSTRAINT DF_HD_TONG DEFAULT (0),
+    TrangThai           NVARCHAR(30)    NOT NULL,
+    CONSTRAINT PK_HOA_DON PRIMARY KEY (MaHD),
+    CONSTRAINT FK_HD_KH FOREIGN KEY (MaKH) REFERENCES dbo.KHACH_HANG(MaKH),
+    CONSTRAINT FK_HD_NVLAP FOREIGN KEY (MaNV_Lap) REFERENCES dbo.NHAN_VIEN(MaNV),
+    CONSTRAINT FK_HD_NVTHUNGAN FOREIGN KEY (MaNV_ThuNgan) REFERENCES dbo.NHAN_VIEN(MaNV)
+);
+GO
+
+-- 14. VE_XEM_PHIM (Vé xem phim điện tử / vé in)
+CREATE TABLE dbo.VE_XEM_PHIM (
+    MaVe            VARCHAR(12)     NOT NULL,
+    MaHD            VARCHAR(12)     NOT NULL,
+    MaSuat          VARCHAR(10)     NOT NULL,
+    MaGhe           VARCHAR(15)     NOT NULL,
+    GiaVeGoc        DECIMAL(10, 2)  NOT NULL,
+    TrangThaiVe     NVARCHAR(30)    NOT NULL,
+    TienHoanTra     DECIMAL(10, 2)  NOT NULL CONSTRAINT DF_VE_HOAN DEFAULT (0),
+    NgayGioInVe     DATETIME        NULL,
+    CONSTRAINT PK_VE_XEM_PHIM PRIMARY KEY (MaVe),
+    CONSTRAINT FK_VE_HOADON FOREIGN KEY (MaHD) REFERENCES dbo.HOA_DON(MaHD),
+    CONSTRAINT FK_VE_SUATGHE FOREIGN KEY (MaSuat, MaGhe) REFERENCES dbo.CHI_TIET_SUAT_GHE(MaSuat, MaGhe)
+);
+GO
+
+-- 15. DICH_VU (Danh mục bắp nước, Combo & Souvenir)
+CREATE TABLE dbo.DICH_VU (
+    MaDV        VARCHAR(10)     NOT NULL,
+    TenDV       NVARCHAR(100)   NOT NULL,
+    LoaiDV      NVARCHAR(30)    NOT NULL,
+    DonViTinh   NVARCHAR(20)    NOT NULL,
+    DonGia      DECIMAL(10, 2)  NOT NULL,
+    MoTa        NVARCHAR(255)   NULL,
+    TrangThai   NVARCHAR(20)    NOT NULL,
+    CONSTRAINT PK_DICH_VU PRIMARY KEY (MaDV)
+);
+GO
+
+-- 16. CHI_TIET_COMBO (Định lượng thành phần Combo)
+CREATE TABLE dbo.CHI_TIET_COMBO (
+    MaCombo             VARCHAR(10)     NOT NULL,
+    MaDV_ThanhPhan      VARCHAR(10)     NOT NULL,
+    SoLuong             INT             NOT NULL,
+    CONSTRAINT PK_CHI_TIET_COMBO PRIMARY KEY (MaCombo, MaDV_ThanhPhan),
+    CONSTRAINT FK_CTC_COMBO FOREIGN KEY (MaCombo) REFERENCES dbo.DICH_VU(MaDV),
+    CONSTRAINT FK_CTC_THANHPHAN FOREIGN KEY (MaDV_ThanhPhan) REFERENCES dbo.DICH_VU(MaDV)
+);
+GO
+
+-- 17. TON_KHO_CUM_RAP (Tồn kho sản phẩm theo cụm rạp)
+CREATE TABLE dbo.TON_KHO_CUM_RAP (
+    MaCumRap        VARCHAR(10)     NOT NULL,
+    MaDV            VARCHAR(10)     NOT NULL,
+    TonKhoDauKy     INT             NOT NULL,
+    SoLuongTon      INT             NOT NULL,
+    NguongToiThieu  INT             NOT NULL,
+    NgayCapNhat     DATETIME        NOT NULL CONSTRAINT DF_TKCR_NGAY DEFAULT (GETDATE()),
+    CONSTRAINT PK_TON_KHO_CUM_RAP PRIMARY KEY (MaCumRap, MaDV),
+    CONSTRAINT FK_TKCR_CUMRAP FOREIGN KEY (MaCumRap) REFERENCES dbo.CUM_RAP(MaCumRap),
+    CONSTRAINT FK_TKCR_DICHVU FOREIGN KEY (MaDV) REFERENCES dbo.DICH_VU(MaDV)
+);
+GO
+
+-- 18. CHI_TIET_HOA_DON_DV (Chi tiết dịch vụ bán kèm)
+CREATE TABLE dbo.CHI_TIET_HOA_DON_DV (
+    MaHD            VARCHAR(12)     NOT NULL,
+    MaDV            VARCHAR(10)     NOT NULL,
+    MaNV_PhucVu     VARCHAR(10)     NULL,
+    SoLuong         INT             NOT NULL,
+    DonGia          DECIMAL(10, 2)  NOT NULL,
+    ThanhTien       DECIMAL(12, 2)  NOT NULL,
+    CONSTRAINT PK_CHI_TIET_HOA_DON_DV PRIMARY KEY (MaHD, MaDV),
+    CONSTRAINT FK_CTHDDV_HD FOREIGN KEY (MaHD) REFERENCES dbo.HOA_DON(MaHD),
+    CONSTRAINT FK_CTHDDV_DV FOREIGN KEY (MaDV) REFERENCES dbo.DICH_VU(MaDV),
+    CONSTRAINT FK_CTHDDV_NV FOREIGN KEY (MaNV_PhucVu) REFERENCES dbo.NHAN_VIEN(MaNV)
+);
+GO
