@@ -1190,6 +1190,434 @@ BEGIN
 END;
 GO
 
+-- QL07: Quản lý dịch vụ, combo và định lượng thành phần (RB_07)
+CREATE OR ALTER PROCEDURE dbo.sp_QL07_QuanLyDichVuCombo
+    @HanhDong           VARCHAR(20) = 'LIST', -- LIST | UPSERT | SET_COMPONENT | REMOVE_COMPONENT | DELETE
+    @MaDV               VARCHAR(10) = NULL,
+    @TenDV              NVARCHAR(100) = NULL,
+    @LoaiDV             NVARCHAR(30) = NULL,
+    @DonViTinh          NVARCHAR(20) = NULL,
+    @DonGia             DECIMAL(10, 2) = NULL,
+    @MoTa               NVARCHAR(255) = NULL,
+    @TrangThai          NVARCHAR(20) = NULL,
+    @MaDV_ThanhPhan     VARCHAR(10) = NULL,
+    @SoLuong            INT = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'LIST'
+    BEGIN
+        SELECT dv.MaDV, dv.TenDV, dv.LoaiDV, dv.DonViTinh, dv.DonGia,
+               dv.MoTa, dv.TrangThai,
+               ISNULL(SUM(ISNULL(cc.SoLuong * thanhPhan.DonGia, 0)), 0) AS TongGiaThanhPhan
+        FROM dbo.DICH_VU dv
+        LEFT JOIN dbo.CHI_TIET_COMBO cc ON cc.MaCombo = dv.MaDV
+        LEFT JOIN dbo.DICH_VU thanhPhan ON thanhPhan.MaDV = cc.MaDV_ThanhPhan
+        GROUP BY dv.MaDV, dv.TenDV, dv.LoaiDV, dv.DonViTinh, dv.DonGia,
+                 dv.MoTa, dv.TrangThai
+        ORDER BY dv.LoaiDV, dv.MaDV;
+
+        SELECT cc.MaCombo, cc.MaDV_ThanhPhan, thanhPhan.TenDV,
+               cc.SoLuong, thanhPhan.DonGia,
+               cc.SoLuong * thanhPhan.DonGia AS ThanhTienThanhPhan
+        FROM dbo.CHI_TIET_COMBO cc
+        INNER JOIN dbo.DICH_VU thanhPhan ON thanhPhan.MaDV = cc.MaDV_ThanhPhan
+        ORDER BY cc.MaCombo, cc.MaDV_ThanhPhan;
+        RETURN;
+    END
+
+    IF @HanhDong NOT IN ('UPSERT', 'SET_COMPONENT', 'REMOVE_COMPONENT', 'DELETE')
+        THROW 51100, 'QL07 action must be LIST, UPSERT, SET_COMPONENT, REMOVE_COMPONENT, or DELETE.', 1;
+    IF @MaDV IS NULL
+        THROW 51101, 'MaDV is required for this QL07 action.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF @HanhDong = 'UPSERT'
+        BEGIN
+            IF @TenDV IS NULL OR @LoaiDV IS NULL OR @DonViTinh IS NULL
+               OR @DonGia IS NULL OR @TrangThai IS NULL
+                THROW 51102, 'Service name, type, unit, price, and status are required.', 1;
+            IF @LoaiDV NOT IN (N'Món đơn', N'Combo', N'Souvenir')
+               OR @DonGia < 0
+               OR @TrangThai NOT IN (N'Đang bán', N'Ngừng bán')
+                THROW 51103, 'Service type, price, or status is invalid.', 1;
+
+            DECLARE @LoaiDVHienTai NVARCHAR(30);
+            SELECT @LoaiDVHienTai = LoaiDV
+            FROM dbo.DICH_VU WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaDV = @MaDV;
+
+            IF EXISTS (
+                SELECT 1
+                FROM dbo.CHI_TIET_COMBO WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaCombo = @MaDV
+            ) AND @LoaiDV <> N'Combo'
+                THROW 51104, 'A service with combo components cannot be changed to a non-combo type.', 1;
+
+            IF @LoaiDV = N'Combo' AND EXISTS (
+                SELECT cc.MaCombo
+                FROM dbo.CHI_TIET_COMBO cc WITH (UPDLOCK, HOLDLOCK)
+                INNER JOIN dbo.DICH_VU thanhPhan WITH (HOLDLOCK)
+                    ON thanhPhan.MaDV = cc.MaDV_ThanhPhan
+                WHERE cc.MaCombo = @MaDV
+                GROUP BY cc.MaCombo
+                HAVING SUM(cc.SoLuong * thanhPhan.DonGia) > @DonGia
+            )
+                THROW 51105, 'RB_07: Combo price cannot exceed the total price of its components.', 1;
+
+            IF @LoaiDV <> N'Combo' AND EXISTS (
+                SELECT cc.MaCombo
+                FROM dbo.CHI_TIET_COMBO cc WITH (UPDLOCK, HOLDLOCK)
+                INNER JOIN dbo.DICH_VU combo WITH (UPDLOCK, HOLDLOCK)
+                    ON combo.MaDV = cc.MaCombo
+                INNER JOIN dbo.DICH_VU thanhPhan WITH (HOLDLOCK)
+                    ON thanhPhan.MaDV = cc.MaDV_ThanhPhan
+                WHERE cc.MaCombo IN (
+                    SELECT MaCombo
+                    FROM dbo.CHI_TIET_COMBO WITH (HOLDLOCK)
+                    WHERE MaDV_ThanhPhan = @MaDV
+                )
+                GROUP BY cc.MaCombo, combo.DonGia
+                HAVING SUM(
+                    cc.SoLuong *
+                    CASE WHEN cc.MaDV_ThanhPhan = @MaDV THEN @DonGia ELSE thanhPhan.DonGia END
+                ) < combo.DonGia
+            )
+                THROW 51106, 'RB_07: This price would make an existing combo cheaper than its components.', 1;
+
+            IF @LoaiDVHienTai IS NULL
+            BEGIN
+                INSERT INTO dbo.DICH_VU (MaDV, TenDV, LoaiDV, DonViTinh, DonGia, MoTa, TrangThai)
+                VALUES (@MaDV, @TenDV, @LoaiDV, @DonViTinh, @DonGia, @MoTa, @TrangThai);
+            END
+            ELSE
+            BEGIN
+                UPDATE dbo.DICH_VU
+                SET TenDV = @TenDV,
+                    LoaiDV = @LoaiDV,
+                    DonViTinh = @DonViTinh,
+                    DonGia = @DonGia,
+                    MoTa = @MoTa,
+                    TrangThai = @TrangThai
+                WHERE MaDV = @MaDV;
+            END
+        END
+        ELSE IF @HanhDong = 'SET_COMPONENT'
+        BEGIN
+            IF @MaDV_ThanhPhan IS NULL OR @SoLuong IS NULL OR @SoLuong <= 0
+                THROW 51107, 'Component service and a positive quantity are required.', 1;
+
+            DECLARE @GiaCombo DECIMAL(10, 2), @GiaThanhPhan DECIMAL(10, 2),
+                    @LoaiThanhPhan NVARCHAR(30), @TongGiaThanhPhanKhac DECIMAL(18, 2);
+
+            SELECT @GiaCombo = DonGia
+            FROM dbo.DICH_VU WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaDV = @MaDV AND LoaiDV = N'Combo';
+            IF @GiaCombo IS NULL
+                THROW 51108, 'MaDV must identify an existing combo.', 1;
+
+            SELECT @GiaThanhPhan = DonGia, @LoaiThanhPhan = LoaiDV
+            FROM dbo.DICH_VU WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaDV = @MaDV_ThanhPhan;
+            IF @GiaThanhPhan IS NULL
+                THROW 51109, 'Component service was not found.', 1;
+            IF @LoaiThanhPhan = N'Combo'
+                THROW 51110, 'A combo cannot contain another combo.', 1;
+
+            SELECT @TongGiaThanhPhanKhac = ISNULL(SUM(cc.SoLuong * dv.DonGia), 0)
+            FROM dbo.CHI_TIET_COMBO cc WITH (UPDLOCK, HOLDLOCK)
+            INNER JOIN dbo.DICH_VU dv WITH (HOLDLOCK) ON dv.MaDV = cc.MaDV_ThanhPhan
+            WHERE cc.MaCombo = @MaDV
+              AND cc.MaDV_ThanhPhan <> @MaDV_ThanhPhan;
+
+            IF @TongGiaThanhPhanKhac + (@SoLuong * @GiaThanhPhan) > @GiaCombo
+                THROW 51111, 'RB_07: Combo price cannot exceed the total price of its components.', 1;
+
+            IF EXISTS (
+                SELECT 1
+                FROM dbo.CHI_TIET_COMBO WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaCombo = @MaDV AND MaDV_ThanhPhan = @MaDV_ThanhPhan
+            )
+                UPDATE dbo.CHI_TIET_COMBO
+                SET SoLuong = @SoLuong
+                WHERE MaCombo = @MaDV AND MaDV_ThanhPhan = @MaDV_ThanhPhan;
+            ELSE
+                INSERT INTO dbo.CHI_TIET_COMBO (MaCombo, MaDV_ThanhPhan, SoLuong)
+                VALUES (@MaDV, @MaDV_ThanhPhan, @SoLuong);
+        END
+        ELSE IF @HanhDong = 'REMOVE_COMPONENT'
+        BEGIN
+            IF @MaDV_ThanhPhan IS NULL
+                THROW 51112, 'MaDV_ThanhPhan is required to remove a combo component.', 1;
+            IF NOT EXISTS (
+                SELECT 1
+                FROM dbo.DICH_VU WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaDV = @MaDV AND LoaiDV = N'Combo'
+            )
+                THROW 51113, 'MaDV must identify an existing combo.', 1;
+
+            DELETE dbo.CHI_TIET_COMBO
+            WHERE MaCombo = @MaDV AND MaDV_ThanhPhan = @MaDV_ThanhPhan;
+            IF @@ROWCOUNT = 0
+                THROW 51114, 'The requested combo component was not found.', 1;
+        END
+        ELSE
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM dbo.DICH_VU WITH (UPDLOCK, HOLDLOCK) WHERE MaDV = @MaDV
+            )
+                THROW 51115, 'Service was not found.', 1;
+            IF EXISTS (SELECT 1 FROM dbo.CHI_TIET_COMBO WHERE MaCombo = @MaDV OR MaDV_ThanhPhan = @MaDV)
+               OR EXISTS (SELECT 1 FROM dbo.TON_KHO_CUM_RAP WHERE MaDV = @MaDV)
+               OR EXISTS (SELECT 1 FROM dbo.CHI_TIET_HOA_DON_DV WHERE MaDV = @MaDV)
+                THROW 51116, 'Service is referenced by a combo, inventory, or invoice and cannot be deleted.', 1;
+
+            DELETE dbo.DICH_VU WHERE MaDV = @MaDV;
+        END
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT MaDV, TenDV, LoaiDV, DonViTinh, DonGia, MoTa, TrangThai
+    FROM dbo.DICH_VU
+    WHERE MaDV = @MaDV;
+
+    SELECT cc.MaCombo, cc.MaDV_ThanhPhan, dv.TenDV, cc.SoLuong, dv.DonGia,
+           cc.SoLuong * dv.DonGia AS ThanhTienThanhPhan
+    FROM dbo.CHI_TIET_COMBO cc
+    INNER JOIN dbo.DICH_VU dv ON dv.MaDV = cc.MaDV_ThanhPhan
+    WHERE cc.MaCombo = @MaDV
+    ORDER BY cc.MaDV_ThanhPhan;
+END;
+GO
+
+-- QL08: Khai báo đầu kỳ, kiểm kê tồn kho và cập nhật giá (UPDLOCK)
+CREATE OR ALTER PROCEDURE dbo.sp_QL08_QuanLyTonKhoCumRap
+    @HanhDong           VARCHAR(20) = 'LIST', -- LIST | OPENING | COUNT | CHANGE_PRICE
+    @MaCumRap           VARCHAR(10) = NULL,
+    @MaDV               VARCHAR(10) = NULL,
+    @TonKhoDauKy        INT = NULL,
+    @SoLuongTon         INT = NULL,
+    @NguongToiThieu     INT = NULL,
+    @SoLuongKiemKe      INT = NULL,
+    @DonGiaMoi          DECIMAL(10, 2) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @HanhDong = 'LIST'
+    BEGIN
+        SELECT tk.MaCumRap, cr.TenCumRap, tk.MaDV, dv.TenDV, dv.LoaiDV,
+               dv.DonGia, tk.TonKhoDauKy, tk.SoLuongTon, tk.NguongToiThieu,
+               tk.NgayCapNhat
+        FROM dbo.TON_KHO_CUM_RAP tk
+        INNER JOIN dbo.CUM_RAP cr ON cr.MaCumRap = tk.MaCumRap
+        INNER JOIN dbo.DICH_VU dv ON dv.MaDV = tk.MaDV
+        WHERE @MaCumRap IS NULL OR tk.MaCumRap = @MaCumRap
+        ORDER BY tk.MaCumRap, tk.MaDV;
+        RETURN;
+    END
+
+    IF @HanhDong NOT IN ('OPENING', 'COUNT', 'CHANGE_PRICE')
+        THROW 51120, 'QL08 action must be LIST, OPENING, COUNT, or CHANGE_PRICE.', 1;
+    IF @MaCumRap IS NULL OR @MaDV IS NULL
+        THROW 51121, 'MaCumRap and MaDV are required for this QL08 action.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        IF @HanhDong = 'OPENING'
+        BEGIN
+            IF @TonKhoDauKy IS NULL OR @NguongToiThieu IS NULL
+               OR @TonKhoDauKy < 0 OR @NguongToiThieu < 0
+               OR (@SoLuongTon IS NOT NULL AND @SoLuongTon < 0)
+                THROW 51122, 'Opening stock, current stock, and minimum threshold must be non-negative.', 1;
+            IF NOT EXISTS (SELECT 1 FROM dbo.DICH_VU WITH (HOLDLOCK) WHERE MaDV = @MaDV)
+                THROW 51123, 'Service was not found.', 1;
+            IF EXISTS (
+                SELECT 1
+                FROM dbo.TON_KHO_CUM_RAP WITH (UPDLOCK, HOLDLOCK)
+                WHERE MaCumRap = @MaCumRap AND MaDV = @MaDV
+            )
+                THROW 51124, 'Opening inventory already exists for this cluster and service.', 1;
+
+            INSERT INTO dbo.TON_KHO_CUM_RAP
+                (MaCumRap, MaDV, TonKhoDauKy, SoLuongTon, NguongToiThieu, NgayCapNhat)
+            VALUES
+                (@MaCumRap, @MaDV, @TonKhoDauKy, ISNULL(@SoLuongTon, @TonKhoDauKy),
+                 @NguongToiThieu, GETDATE());
+        END
+        ELSE IF @HanhDong = 'COUNT'
+        BEGIN
+            IF @SoLuongKiemKe IS NULL OR @SoLuongKiemKe < 0
+                THROW 51125, 'A non-negative counted stock quantity is required.', 1;
+
+            UPDATE dbo.TON_KHO_CUM_RAP WITH (UPDLOCK, ROWLOCK)
+            SET SoLuongTon = @SoLuongKiemKe,
+                NgayCapNhat = GETDATE()
+            WHERE MaCumRap = @MaCumRap AND MaDV = @MaDV;
+            IF @@ROWCOUNT = 0
+                THROW 51126, 'Inventory was not found for this cluster and service.', 1;
+        END
+        ELSE
+        BEGIN
+            IF @DonGiaMoi IS NULL OR @DonGiaMoi < 0
+                THROW 51127, 'A non-negative new service price is required.', 1;
+
+            DECLARE @TonHienTai INT, @LoaiDV NVARCHAR(30);
+            SELECT @TonHienTai = SoLuongTon
+            FROM dbo.TON_KHO_CUM_RAP WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaCumRap = @MaCumRap AND MaDV = @MaDV;
+            IF @TonHienTai IS NULL
+                THROW 51128, 'Inventory was not found for this cluster and service.', 1;
+
+            SELECT @LoaiDV = LoaiDV
+            FROM dbo.DICH_VU WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaDV = @MaDV;
+            IF @LoaiDV IS NULL
+                THROW 51129, 'Service was not found.', 1;
+
+            IF @LoaiDV = N'Combo' AND EXISTS (
+                SELECT cc.MaCombo
+                FROM dbo.CHI_TIET_COMBO cc WITH (UPDLOCK, HOLDLOCK)
+                INNER JOIN dbo.DICH_VU thanhPhan WITH (HOLDLOCK)
+                    ON thanhPhan.MaDV = cc.MaDV_ThanhPhan
+                WHERE cc.MaCombo = @MaDV
+                GROUP BY cc.MaCombo
+                HAVING SUM(cc.SoLuong * thanhPhan.DonGia) > @DonGiaMoi
+            )
+                THROW 51130, 'RB_07: Combo price cannot be lower than the total price of its components.', 1;
+
+            IF @LoaiDV <> N'Combo' AND EXISTS (
+                SELECT cc.MaCombo
+                FROM dbo.CHI_TIET_COMBO cc WITH (UPDLOCK, HOLDLOCK)
+                INNER JOIN dbo.DICH_VU combo WITH (UPDLOCK, HOLDLOCK)
+                    ON combo.MaDV = cc.MaCombo
+                INNER JOIN dbo.DICH_VU thanhPhan WITH (HOLDLOCK)
+                    ON thanhPhan.MaDV = cc.MaDV_ThanhPhan
+                WHERE cc.MaCombo IN (
+                    SELECT MaCombo
+                    FROM dbo.CHI_TIET_COMBO WITH (HOLDLOCK)
+                    WHERE MaDV_ThanhPhan = @MaDV
+                )
+                GROUP BY cc.MaCombo, combo.DonGia
+                HAVING SUM(
+                    cc.SoLuong *
+                    CASE WHEN cc.MaDV_ThanhPhan = @MaDV THEN @DonGiaMoi ELSE thanhPhan.DonGia END
+                ) < combo.DonGia
+            )
+                THROW 51131, 'RB_07: This price would invalidate an existing combo price.', 1;
+
+            UPDATE dbo.DICH_VU
+            SET DonGia = @DonGiaMoi
+            WHERE MaDV = @MaDV;
+        END
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT tk.MaCumRap, tk.MaDV, dv.TenDV, dv.LoaiDV, dv.DonGia,
+           tk.TonKhoDauKy, tk.SoLuongTon, tk.NguongToiThieu, tk.NgayCapNhat
+    FROM dbo.TON_KHO_CUM_RAP tk
+    INNER JOIN dbo.DICH_VU dv ON dv.MaDV = tk.MaDV
+    WHERE tk.MaCumRap = @MaCumRap AND tk.MaDV = @MaDV;
+END;
+GO
+
+-- QL09: Thống kê doanh thu hóa đơn đã thanh toán và hoa hồng dịch vụ 1% (RB_09)
+CREATE OR ALTER PROCEDURE dbo.sp_QL09_ThongKeDoanhThuHoaHong
+    @TuNgay     DATE,
+    @DenNgay    DATE,
+    @MaNV       VARCHAR(10) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @TuNgay IS NULL OR @DenNgay IS NULL OR @DenNgay < @TuNgay
+        THROW 51140, 'A valid date range with DenNgay on or after TuNgay is required.', 1;
+
+    DECLARE @HoaDon TABLE (
+        MaHD VARCHAR(12) PRIMARY KEY,
+        TongTienVe DECIMAL(12, 2) NOT NULL,
+        TongTienDichVu DECIMAL(12, 2) NOT NULL,
+        TongThanhToan DECIMAL(12, 2) NOT NULL
+    );
+    DECLARE @HoaHong TABLE (
+        MaNV VARCHAR(10) PRIMARY KEY,
+        HoTen NVARCHAR(100) NOT NULL,
+        DoanhSoDichVu DECIMAL(18, 2) NOT NULL,
+        TienHoaHong DECIMAL(18, 2) NOT NULL
+    );
+    DECLARE @SoHoaDon INT, @TongTienVe DECIMAL(18, 2),
+            @TongTienDichVu DECIMAL(18, 2), @TongDoanhThu DECIMAL(18, 2),
+            @TongHoaHong DECIMAL(18, 2);
+
+    BEGIN TRY
+        SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+        BEGIN TRANSACTION;
+
+        INSERT INTO @HoaDon (MaHD, TongTienVe, TongTienDichVu, TongThanhToan)
+        SELECT hd.MaHD, hd.TongTienVe, hd.TongTienDichVu, hd.TongThanhToan
+        FROM dbo.HOA_DON hd WITH (HOLDLOCK, INDEX(IX_HOADON_NGAY_TRANGTHAI))
+        WHERE hd.NgayGioLap >= @TuNgay
+          AND hd.NgayGioLap < DATEADD(DAY, 1, @DenNgay)
+          AND hd.TrangThai = N'Đã thanh toán';
+
+        SELECT @SoHoaDon = COUNT(*),
+               @TongTienVe = ISNULL(SUM(TongTienVe), 0),
+               @TongTienDichVu = ISNULL(SUM(TongTienDichVu), 0),
+               @TongDoanhThu = ISNULL(SUM(TongThanhToan), 0)
+        FROM @HoaDon;
+
+        INSERT INTO @HoaHong (MaNV, HoTen, DoanhSoDichVu, TienHoaHong)
+        SELECT nv.MaNV, nv.HoTen,
+               SUM(ct.ThanhTien),
+               CAST(ROUND(SUM(ct.ThanhTien) * 0.01, 2) AS DECIMAL(18, 2))
+        FROM @HoaDon hd
+        INNER JOIN dbo.CHI_TIET_HOA_DON_DV ct WITH (HOLDLOCK) ON ct.MaHD = hd.MaHD
+        INNER JOIN dbo.NHAN_VIEN nv WITH (HOLDLOCK) ON nv.MaNV = ct.MaNV_PhucVu
+        WHERE ct.MaNV_PhucVu IS NOT NULL
+          AND (@MaNV IS NULL OR nv.MaNV = @MaNV)
+        GROUP BY nv.MaNV, nv.HoTen;
+
+        SELECT @TongHoaHong = ISNULL(SUM(TienHoaHong), 0)
+        FROM @HoaHong;
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT @TuNgay AS TuNgay, @DenNgay AS DenNgay,
+           @SoHoaDon AS SoHoaDon,
+           @TongTienVe AS TongTienVe,
+           @TongTienDichVu AS TongTienDichVu,
+           @TongDoanhThu AS TongDoanhThu,
+           CAST(1.00 AS DECIMAL(5, 2)) AS TyLeHoaHongPhanTram,
+           @TongHoaHong AS TongHoaHong;
+
+    SELECT MaNV, HoTen, DoanhSoDichVu, TienHoaHong
+    FROM @HoaHong
+    ORDER BY MaNV;
+END;
+GO
+
 -- ============================================================================
 
 -- 4. PHÂN HỆ NHÂN VIÊN KỸ THUẬT (KT01, KT02)
