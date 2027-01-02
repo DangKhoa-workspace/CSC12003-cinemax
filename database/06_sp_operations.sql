@@ -2197,5 +2197,725 @@ GO
 -- ============================================================================
 -- 6. PHÂN HỆ BÁN VÉ, THU NGÂN TẠI QUẦY, DỊCH VỤ & SCHEDULER (BV01, TN01, DV01-02, SYS01-02)
 -- [VÙNG PHỤ TRÁCH CỦA ĐỖ BÁ DANH LỘC (24122041): Task 20 / T-SP-08]
--- (sp_BV01_LapPhieuBanVeTaiQuay, sp_TN01_ThuNganXacNhanThanhToan, sp_DV01_DV02_BanDichVuTaiQuay, sp_SYS01_SYS02_ThuHoiGheQuaHan)
+-- (sp_BV01_LapPhieuBanVeTaiQuay, sp_TN01_ThuNganXacNhanThanhToan, sp_DV01_KiemTraVeHienTai,
+--  sp_DV02_BanDichVuTaiQuay, sp_SYS01_ThuHoiGheQuaHan, sp_SYS02_HuyHoaDonQuaHan)
 -- ============================================================================
+
+-- BV01: Lập hóa đơn giữ vé tại quầy, áp dụng ưu đãi theo hạng thẻ hội viên
+CREATE OR ALTER PROCEDURE dbo.sp_BV01_LapPhieuBanVeTaiQuay
+    @MaNV_BanVe        VARCHAR(10),
+    @MaSuat            VARCHAR(10),
+    @DanhSachGheJSON   NVARCHAR(MAX),
+    @MaKH              VARCHAR(10) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @MaNV_BanVe IS NULL OR @MaSuat IS NULL OR COALESCE(ISJSON(@DanhSachGheJSON), 0) <> 1
+        THROW 51200, 'Employee, showtime, and a valid seat JSON array are required.', 1;
+    IF EXISTS (
+        SELECT 1
+        FROM OPENJSON(@DanhSachGheJSON)
+        WHERE [type] <> 1 OR [value] IS NULL OR LEN([value]) = 0 OR LEN([value]) > 15
+    )
+        THROW 51201, 'Seat list must contain only non-empty seat codes of at most 15 characters.', 1;
+
+    IF EXISTS (
+        SELECT CAST([value] AS VARCHAR(15))
+        FROM OPENJSON(@DanhSachGheJSON)
+        GROUP BY CAST([value] AS VARCHAR(15))
+        HAVING COUNT(*) > 1
+    )
+        THROW 51203, 'Seat list contains duplicate seat codes.', 1;
+
+    DECLARE @Ghe TABLE (MaGhe VARCHAR(15) PRIMARY KEY, GiaVe DECIMAL(10, 2) NULL);
+    INSERT INTO @Ghe (MaGhe)
+    SELECT CAST([value] AS VARCHAR(15))
+    FROM OPENJSON(@DanhSachGheJSON);
+
+    IF NOT EXISTS (SELECT 1 FROM @Ghe)
+        THROW 51202, 'At least one seat is required.', 1;
+
+    DECLARE @Now DATETIME = GETDATE(), @MaCumRap VARCHAR(10),
+            @MaCumRapNV VARCHAR(10), @ChucVu NVARCHAR(30), @MaTK VARCHAR(10),
+            @NgayChieu DATE, @GioBatDau TIME(0),
+            @LoaiThe NVARCHAR(30), @PhanTramGiam DECIMAL(5, 2) = 0,
+            @ThoiDiemChieu DATETIME, @HanThanhToanPhut INT,
+            @TongTienVe DECIMAL(12, 2), @TongThanhToan DECIMAL(12, 2),
+            @NextHD BIGINT, @NextVE BIGINT, @NewMaHD VARCHAR(12);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        SELECT @MaCumRap = pc.MaCumRap, @NgayChieu = sc.NgayChieu,
+               @GioBatDau = sc.GioBatDau
+        FROM dbo.SUAT_CHIEU sc WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+        WHERE sc.MaSuat = @MaSuat
+          AND sc.TrangThaiSuatChieu IN (N'Sắp chiếu', N'Đã chuyển phòng');
+
+        IF @MaCumRap IS NULL
+            THROW 51204, 'Showtime was not found or is not available for sale.', 1;
+
+        SELECT @MaCumRapNV = MaCumRap, @ChucVu = ChucVu
+        FROM dbo.NHAN_VIEN WITH (HOLDLOCK)
+        WHERE MaNV = @MaNV_BanVe;
+        SELECT TOP (1) @MaTK = MaTK
+        FROM dbo.TAI_KHOAN WITH (HOLDLOCK)
+        WHERE MaNV = @MaNV_BanVe AND TrangThai = N'Hoạt động'
+        ORDER BY MaTK;
+
+        IF @MaCumRapNV IS NULL OR @ChucVu <> N'Bán vé'
+            THROW 51205, 'Employee must be an active ticket-sales employee.', 1;
+        IF @MaCumRapNV <> @MaCumRap
+            THROW 51206, 'Ticket-sales employee and showtime must belong to the same cluster.', 1;
+
+        IF @MaKH IS NOT NULL
+        BEGIN
+            SELECT @LoaiThe = LoaiThe
+            FROM dbo.KHACH_HANG WITH (HOLDLOCK)
+            WHERE MaKH = @MaKH;
+            IF @LoaiThe IS NULL
+                THROW 51207, 'Customer was not found.', 1;
+        END
+
+        SET @PhanTramGiam = CASE @LoaiThe
+            WHEN N'VIP' THEN 20
+            WHEN N'Học sinh/Sinh viên' THEN 10
+            WHEN N'Thành viên' THEN 5
+            ELSE 0
+        END;
+
+        SET @ThoiDiemChieu = DATEADD(
+            SECOND,
+            DATEDIFF(SECOND, '00:00:00', @GioBatDau),
+            CAST(@NgayChieu AS DATETIME)
+        );
+        SET @HanThanhToanPhut = ISNULL((
+            SELECT TOP (1) TRY_CONVERT(INT, GiaTri)
+            FROM dbo.THAM_SO_HE_THONG
+            WHERE TenThamSo = 'HAN_THANH_TOAN_TAI_QUAY'
+        ), 15);
+        IF @HanThanhToanPhut <= 0
+            THROW 51208, 'Counter payment deadline setting must be positive.', 1;
+        IF DATEDIFF(MINUTE, @Now, @ThoiDiemChieu) < @HanThanhToanPhut
+            THROW 51209, 'Showtime is too close to create a counter reservation.', 1;
+
+        DECLARE @MaGhe VARCHAR(15), @TrangThaiGhe NVARCHAR(30),
+                @GiaVe DECIMAL(10, 2);
+        DECLARE curGhe CURSOR LOCAL FAST_FORWARD FOR
+            SELECT MaGhe FROM @Ghe ORDER BY MaGhe;
+        OPEN curGhe;
+        FETCH NEXT FROM curGhe INTO @MaGhe;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SET @TrangThaiGhe = NULL;
+            SET @GiaVe = NULL;
+
+            SELECT @TrangThaiGhe = TrangThai, @GiaVe = GiaVe
+            FROM dbo.CHI_TIET_SUAT_GHE WITH (UPDLOCK, ROWLOCK)
+            WHERE MaSuat = @MaSuat AND MaGhe = @MaGhe;
+
+            IF @TrangThaiGhe IS NULL
+                THROW 51210, 'A requested seat does not exist for this showtime.', 1;
+            IF @TrangThaiGhe <> N'Trống'
+                THROW 51211, 'A requested seat is not available; run the expired-hold scheduler before reusing held seats.', 1;
+
+            UPDATE @Ghe SET GiaVe = @GiaVe WHERE MaGhe = @MaGhe;
+            FETCH NEXT FROM curGhe INTO @MaGhe;
+        END
+        CLOSE curGhe;
+        DEALLOCATE curGhe;
+
+        SELECT @TongTienVe = SUM(GiaVe) FROM @Ghe;
+        SET @TongThanhToan = ROUND(@TongTienVe * (1.0 - @PhanTramGiam / 100.0), 0);
+
+        SELECT @NextHD = ISNULL(MAX(TRY_CONVERT(BIGINT, SUBSTRING(MaHD, 3, 10))), 2611050) + 1
+        FROM dbo.HOA_DON WITH (UPDLOCK, HOLDLOCK)
+        WHERE MaHD LIKE 'HD%';
+        SELECT @NextVE = ISNULL(MAX(TRY_CONVERT(BIGINT, SUBSTRING(MaVe, 3, 10))), 2611100) + 1
+        FROM dbo.VE_XEM_PHIM WITH (UPDLOCK, HOLDLOCK)
+        WHERE MaVe LIKE 'VE%';
+
+        IF @NextHD > 9999999999 OR @NextVE + (SELECT COUNT(*) FROM @Ghe) - 1 > 9999999999
+            THROW 51212, 'Invoice or ticket number exceeds the supported identifier length.', 1;
+        SET @NewMaHD = 'HD' + CONVERT(VARCHAR(10), @NextHD);
+
+        INSERT INTO dbo.HOA_DON
+            (MaHD, MaKH, MaNV_Lap, MaNV_ThuNgan, NgayGioLap, KenhBan,
+             HinhThucThanhToan, TongTienVe, TongTienDichVu, PhanTramGiamGia,
+             TongThanhToan, TrangThai)
+        VALUES
+            (@NewMaHD, @MaKH, @MaNV_BanVe, NULL, @Now, N'Tại quầy',
+             N'Thanh toán tại quầy', @TongTienVe, 0, @PhanTramGiam,
+             @TongThanhToan, N'Chờ thanh toán');
+
+        UPDATE ctsg
+        SET TrangThai = N'Đang giữ chỗ',
+            ThoiDiemGiuCho = @Now,
+            HanGiuCho = DATEADD(MINUTE, -@HanThanhToanPhut, @ThoiDiemChieu),
+            MaTK_GiuCho = @MaTK
+        FROM dbo.CHI_TIET_SUAT_GHE ctsg
+        INNER JOIN @Ghe ghe ON ghe.MaGhe = ctsg.MaGhe
+        WHERE ctsg.MaSuat = @MaSuat
+          AND ctsg.TrangThai = N'Trống';
+
+        IF @@ROWCOUNT <> (SELECT COUNT(*) FROM @Ghe)
+            THROW 51213, 'A seat changed state while creating the counter invoice.', 1;
+
+        INSERT INTO dbo.VE_XEM_PHIM
+            (MaVe, MaHD, MaSuat, MaGhe, GiaVeGoc, TrangThaiVe, TienHoanTra, NgayGioInVe)
+        SELECT
+            'VE' + CONVERT(VARCHAR(10), @NextVE + ROW_NUMBER() OVER (ORDER BY ghe.MaGhe) - 1),
+            @NewMaHD, @MaSuat, ghe.MaGhe, ghe.GiaVe,
+            N'Giữ chỗ tại quầy', 0, NULL
+        FROM @Ghe ghe;
+
+        COMMIT TRANSACTION;
+
+        SELECT MaHD, MaKH, MaNV_Lap, NgayGioLap, KenhBan, TongTienVe,
+               PhanTramGiamGia, TongThanhToan, TrangThai
+        FROM dbo.HOA_DON
+        WHERE MaHD = @NewMaHD;
+
+        SELECT MaVe, MaSuat, MaGhe, GiaVeGoc, TrangThaiVe
+        FROM dbo.VE_XEM_PHIM
+        WHERE MaHD = @NewMaHD
+        ORDER BY MaGhe;
+    END TRY
+    BEGIN CATCH
+        IF CURSOR_STATUS('local', 'curGhe') >= 0 CLOSE curGhe;
+        IF CURSOR_STATUS('local', 'curGhe') > -3 DEALLOCATE curGhe;
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END;
+GO
+
+-- TN01: Thu ngân xác nhận thanh toán, chuyển ghế sang đã bán và in vé
+CREATE OR ALTER PROCEDURE dbo.sp_TN01_ThuNganXacNhanThanhToan
+    @MaHD               VARCHAR(12),
+    @MaNV_ThuNgan       VARCHAR(10),
+    @HinhThucThanhToan  NVARCHAR(30)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @MaHD IS NULL OR @MaNV_ThuNgan IS NULL OR @HinhThucThanhToan IS NULL
+       OR @HinhThucThanhToan NOT IN (N'Tiền mặt', N'Quét QR', N'Thẻ', N'Ví điện tử')
+        THROW 51220, 'Invoice, cashier, and a valid payment method are required.', 1;
+
+    DECLARE @Now DATETIME = GETDATE(), @TrangThaiHD NVARCHAR(30),
+            @KenhBan NVARCHAR(20), @MaKH VARCHAR(10), @TongThanhToan DECIMAL(12, 2),
+            @MaCumRapNV VARCHAR(10), @ChucVu NVARCHAR(30), @SoVe INT,
+            @MaSuat VARCHAR(10), @MaGhe VARCHAR(15), @TrangThaiGhe NVARCHAR(30),
+            @HanGiuCho DATETIME;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        SELECT @TrangThaiHD = TrangThai, @KenhBan = KenhBan,
+               @MaKH = MaKH, @TongThanhToan = TongThanhToan
+        FROM dbo.HOA_DON WITH (UPDLOCK, HOLDLOCK)
+        WHERE MaHD = @MaHD;
+
+        IF @TrangThaiHD IS NULL
+            THROW 51221, 'Invoice was not found.', 1;
+        IF @TrangThaiHD <> N'Chờ thanh toán' OR @KenhBan <> N'Tại quầy'
+            THROW 51222, 'Only an unpaid counter invoice can be confirmed by the cashier.', 1;
+
+        SELECT @MaCumRapNV = MaCumRap, @ChucVu = ChucVu
+        FROM dbo.NHAN_VIEN WITH (HOLDLOCK)
+        WHERE MaNV = @MaNV_ThuNgan;
+        IF @MaCumRapNV IS NULL OR @ChucVu <> N'Thu ngân'
+            THROW 51223, 'Employee must be a cashier.', 1;
+
+        SELECT @SoVe = COUNT(*)
+        FROM dbo.VE_XEM_PHIM WITH (UPDLOCK, HOLDLOCK)
+        WHERE MaHD = @MaHD AND TrangThaiVe = N'Giữ chỗ tại quầy';
+        IF ISNULL(@SoVe, 0) = 0 OR EXISTS (
+            SELECT 1
+            FROM dbo.VE_XEM_PHIM WITH (HOLDLOCK)
+            WHERE MaHD = @MaHD AND TrangThaiVe <> N'Giữ chỗ tại quầy'
+        )
+            THROW 51224, 'Invoice does not contain only counter-held tickets.', 1;
+
+        IF EXISTS (
+            SELECT 1
+            FROM dbo.VE_XEM_PHIM v WITH (HOLDLOCK)
+            INNER JOIN dbo.SUAT_CHIEU sc ON sc.MaSuat = v.MaSuat
+            INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+            WHERE v.MaHD = @MaHD
+              AND (pc.MaCumRap <> @MaCumRapNV OR sc.TrangThaiSuatChieu NOT IN (N'Sắp chiếu', N'Đã chuyển phòng'))
+        )
+            THROW 51225, 'Cashier and all invoiced showtimes must belong to the same active cluster.', 1;
+
+        DECLARE curVe CURSOR LOCAL FAST_FORWARD FOR
+            SELECT MaSuat, MaGhe
+            FROM dbo.VE_XEM_PHIM WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaHD = @MaHD
+            ORDER BY MaSuat, MaGhe;
+        OPEN curVe;
+        FETCH NEXT FROM curVe INTO @MaSuat, @MaGhe;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SET @TrangThaiGhe = NULL;
+            SET @HanGiuCho = NULL;
+            SELECT @TrangThaiGhe = TrangThai, @HanGiuCho = HanGiuCho
+            FROM dbo.CHI_TIET_SUAT_GHE WITH (UPDLOCK, ROWLOCK)
+            WHERE MaSuat = @MaSuat AND MaGhe = @MaGhe;
+
+            IF @TrangThaiGhe <> N'Đang giữ chỗ' OR @HanGiuCho IS NULL OR @HanGiuCho <= @Now
+                THROW 51226, 'A ticket seat is no longer held or its counter payment deadline has expired.', 1;
+
+            FETCH NEXT FROM curVe INTO @MaSuat, @MaGhe;
+        END
+        CLOSE curVe;
+        DEALLOCATE curVe;
+
+        UPDATE ctsg
+        SET TrangThai = N'Đã bán',
+            ThoiDiemGiuCho = NULL,
+            HanGiuCho = NULL,
+            MaTK_GiuCho = NULL
+        FROM dbo.CHI_TIET_SUAT_GHE ctsg
+        INNER JOIN dbo.VE_XEM_PHIM v ON v.MaSuat = ctsg.MaSuat AND v.MaGhe = ctsg.MaGhe
+        WHERE v.MaHD = @MaHD AND v.TrangThaiVe = N'Giữ chỗ tại quầy';
+
+        UPDATE dbo.VE_XEM_PHIM
+        SET TrangThaiVe = N'Đã in vé',
+            NgayGioInVe = @Now
+        WHERE MaHD = @MaHD AND TrangThaiVe = N'Giữ chỗ tại quầy';
+
+        UPDATE dbo.HOA_DON
+        SET MaNV_ThuNgan = @MaNV_ThuNgan,
+            HinhThucThanhToan = @HinhThucThanhToan,
+            TrangThai = N'Đã thanh toán'
+        WHERE MaHD = @MaHD AND TrangThai = N'Chờ thanh toán';
+
+        IF @MaKH IS NOT NULL
+            UPDATE dbo.KHACH_HANG
+            SET DiemTichLuy = DiemTichLuy + CAST(@TongThanhToan / 10000 AS INT)
+            WHERE MaKH = @MaKH;
+
+        COMMIT TRANSACTION;
+
+        SELECT MaHD, MaKH, MaNV_ThuNgan, HinhThucThanhToan,
+               TongThanhToan, TrangThai
+        FROM dbo.HOA_DON
+        WHERE MaHD = @MaHD;
+
+        SELECT MaVe, MaSuat, MaGhe, GiaVeGoc, TrangThaiVe, NgayGioInVe
+        FROM dbo.VE_XEM_PHIM
+        WHERE MaHD = @MaHD
+        ORDER BY MaSuat, MaGhe;
+    END TRY
+    BEGIN CATCH
+        IF CURSOR_STATUS('local', 'curVe') >= 0 CLOSE curVe;
+        IF CURSOR_STATUS('local', 'curVe') > -3 DEALLOCATE curVe;
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END;
+GO
+
+-- DV01: Kiểm tra vé dịch vụ còn hiệu lực trong ngày hiện tại (RB_08)
+CREATE OR ALTER PROCEDURE dbo.sp_DV01_KiemTraVeHienTai
+    @MaVe VARCHAR(12)
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    IF @MaVe IS NULL
+        THROW 51230, 'MaVe is required.', 1;
+
+    DECLARE @MaHD VARCHAR(12), @TrangThaiVe NVARCHAR(30),
+            @TrangThaiHD NVARCHAR(30), @NgayChieu DATE;
+    SELECT @MaHD = v.MaHD, @TrangThaiVe = v.TrangThaiVe,
+           @TrangThaiHD = hd.TrangThai, @NgayChieu = sc.NgayChieu
+    FROM dbo.VE_XEM_PHIM v
+    INNER JOIN dbo.HOA_DON hd ON hd.MaHD = v.MaHD
+    INNER JOIN dbo.SUAT_CHIEU sc ON sc.MaSuat = v.MaSuat
+    WHERE v.MaVe = @MaVe;
+
+    IF @MaHD IS NULL
+        THROW 51234, 'Ticket was not found.', 1;
+    IF @TrangThaiVe NOT IN (N'Đã thanh toán', N'Đã in vé')
+       OR @TrangThaiHD <> N'Đã thanh toán'
+       OR @NgayChieu <> CONVERT(DATE, GETDATE())
+        THROW 51235, 'RB_08: Service sales require a paid ticket for a showtime on the current date.', 1;
+
+    SELECT v.MaVe, v.MaHD, v.MaSuat, v.MaGhe, v.TrangThaiVe,
+           hd.TrangThai AS TrangThaiHoaDon, sc.NgayChieu, pc.MaCumRap
+    FROM dbo.VE_XEM_PHIM v
+    INNER JOIN dbo.HOA_DON hd ON hd.MaHD = v.MaHD
+    INNER JOIN dbo.SUAT_CHIEU sc ON sc.MaSuat = v.MaSuat
+    INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+    WHERE v.MaVe = @MaVe;
+END;
+GO
+
+-- DV02: Bán dịch vụ cho vé trong ngày, trừ kho và cộng dồn hóa đơn (RB_07, RB_08)
+CREATE OR ALTER PROCEDURE dbo.sp_DV02_BanDichVuTaiQuay
+    @MaNV_PhucVu   VARCHAR(10),
+    @MaVe          VARCHAR(12),
+    @DichVuJSON    NVARCHAR(MAX)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @MaNV_PhucVu IS NULL OR @MaVe IS NULL OR COALESCE(ISJSON(@DichVuJSON), 0) <> 1
+        THROW 51230, 'Service employee, ticket, and a valid service JSON array are required.', 1;
+    IF EXISTS (
+        SELECT 1
+        FROM OPENJSON(@DichVuJSON) AS item
+        WHERE item.[type] <> 5
+           OR JSON_VALUE(item.[value], '$.MaDV') IS NULL
+           OR LEN(JSON_VALUE(item.[value], '$.MaDV')) > 10
+           OR TRY_CONVERT(INT, JSON_VALUE(item.[value], '$.SoLuong')) IS NULL
+           OR TRY_CONVERT(INT, JSON_VALUE(item.[value], '$.SoLuong')) <= 0
+    )
+        THROW 51231, 'Each service item must provide a service code and a positive integer quantity.', 1;
+
+    DECLARE @DongJSON TABLE (MaDV VARCHAR(10) NOT NULL, SoLuong INT NOT NULL);
+    INSERT INTO @DongJSON (MaDV, SoLuong)
+    SELECT CAST(JSON_VALUE(item.[value], '$.MaDV') AS VARCHAR(10)),
+           TRY_CONVERT(INT, JSON_VALUE(item.[value], '$.SoLuong'))
+    FROM OPENJSON(@DichVuJSON) AS item;
+
+    IF NOT EXISTS (SELECT 1 FROM @DongJSON)
+        THROW 51232, 'At least one service item is required.', 1;
+    IF EXISTS (
+        SELECT MaDV
+        FROM @DongJSON
+        GROUP BY MaDV
+        HAVING SUM(CONVERT(BIGINT, SoLuong)) > 2147483647
+    )
+        THROW 51233, 'Combined service quantity exceeds the supported range.', 1;
+
+    DECLARE @DVDat TABLE (
+        MaDV VARCHAR(10) PRIMARY KEY,
+        SoLuong INT NOT NULL,
+        DonGia DECIMAL(10, 2) NULL
+    );
+    INSERT INTO @DVDat (MaDV, SoLuong)
+    SELECT MaDV, SUM(SoLuong)
+    FROM @DongJSON
+    GROUP BY MaDV;
+
+    DECLARE @Now DATETIME = GETDATE(), @MaHD VARCHAR(12),
+            @MaCumRap VARCHAR(10), @MaCumRapNV VARCHAR(10),
+            @TrangThaiVe NVARCHAR(30), @TrangThaiHD NVARCHAR(30),
+            @NgayChieu DATE, @ChucVu NVARCHAR(30),
+            @MaDV VARCHAR(10), @SoLuong INT, @Ton INT,
+            @GiaDV DECIMAL(10, 2), @TrangThaiDV NVARCHAR(20),
+            @TongTienBan DECIMAL(18, 2);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        SELECT @MaHD = MaHD
+        FROM dbo.VE_XEM_PHIM
+        WHERE MaVe = @MaVe;
+        IF @MaHD IS NULL
+            THROW 51234, 'Ticket was not found.', 1;
+
+        SELECT @TrangThaiHD = TrangThai
+        FROM dbo.HOA_DON WITH (UPDLOCK, HOLDLOCK)
+        WHERE MaHD = @MaHD;
+        SELECT @MaCumRap = pc.MaCumRap,
+               @TrangThaiVe = v.TrangThaiVe, @NgayChieu = sc.NgayChieu
+        FROM dbo.VE_XEM_PHIM v WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN dbo.SUAT_CHIEU sc WITH (HOLDLOCK) ON sc.MaSuat = v.MaSuat
+        INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+        WHERE v.MaVe = @MaVe AND v.MaHD = @MaHD;
+        IF @TrangThaiVe NOT IN (N'Đã thanh toán', N'Đã in vé')
+           OR @TrangThaiHD <> N'Đã thanh toán'
+           OR @NgayChieu <> CONVERT(DATE, @Now)
+            THROW 51235, 'RB_08: Service sales require a paid ticket for a showtime on the current date.', 1;
+
+        SELECT @MaCumRapNV = MaCumRap, @ChucVu = ChucVu
+        FROM dbo.NHAN_VIEN WITH (HOLDLOCK)
+        WHERE MaNV = @MaNV_PhucVu;
+        IF @MaCumRapNV IS NULL OR @ChucVu <> N'Dịch vụ'
+            THROW 51236, 'Employee must belong to the service department.', 1;
+        IF @MaCumRapNV <> @MaCumRap
+            THROW 51237, 'Service employee and ticket showtime must belong to the same cluster.', 1;
+
+        DECLARE curDV CURSOR LOCAL FAST_FORWARD FOR
+            SELECT MaDV, SoLuong FROM @DVDat ORDER BY MaDV;
+        OPEN curDV;
+        FETCH NEXT FROM curDV INTO @MaDV, @SoLuong;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            SET @Ton = NULL;
+            SET @GiaDV = NULL;
+            SET @TrangThaiDV = NULL;
+
+            SELECT @Ton = SoLuongTon
+            FROM dbo.TON_KHO_CUM_RAP WITH (UPDLOCK, ROWLOCK)
+            WHERE MaCumRap = @MaCumRap AND MaDV = @MaDV;
+            SELECT @GiaDV = DonGia, @TrangThaiDV = TrangThai
+            FROM dbo.DICH_VU WITH (HOLDLOCK)
+            WHERE MaDV = @MaDV;
+
+            IF @GiaDV IS NULL OR @TrangThaiDV <> N'Đang bán'
+                THROW 51238, 'Service does not exist or is not available for sale.', 1;
+            IF @Ton IS NULL OR @Ton < @SoLuong
+                THROW 51239, 'RB_07: Insufficient inventory for the requested service.', 1;
+
+            UPDATE dbo.TON_KHO_CUM_RAP
+            SET SoLuongTon = SoLuongTon - @SoLuong,
+                NgayCapNhat = @Now
+            WHERE MaCumRap = @MaCumRap AND MaDV = @MaDV;
+
+            UPDATE @DVDat SET DonGia = @GiaDV WHERE MaDV = @MaDV;
+            FETCH NEXT FROM curDV INTO @MaDV, @SoLuong;
+        END
+        CLOSE curDV;
+        DEALLOCATE curDV;
+
+        SELECT @TongTienBan = SUM(CONVERT(DECIMAL(18, 2), SoLuong) * DonGia)
+        FROM @DVDat;
+
+        IF EXISTS (
+            SELECT 1
+            FROM @DVDat dv
+            INNER JOIN dbo.CHI_TIET_HOA_DON_DV c WITH (UPDLOCK, HOLDLOCK)
+                ON c.MaHD = @MaHD AND c.MaDV = dv.MaDV
+            WHERE c.MaNV_PhucVu IS NULL OR c.MaNV_PhucVu <> @MaNV_PhucVu
+        )
+            THROW 51240, 'An existing service line on this invoice is assigned to another employee; it cannot be merged without losing commission attribution.', 1;
+
+        UPDATE c
+        SET SoLuong = c.SoLuong + dv.SoLuong,
+            DonGia = dv.DonGia,
+            ThanhTien = c.ThanhTien + (dv.SoLuong * dv.DonGia)
+        FROM dbo.CHI_TIET_HOA_DON_DV c
+        INNER JOIN @DVDat dv ON dv.MaDV = c.MaDV
+        WHERE c.MaHD = @MaHD;
+
+        INSERT INTO dbo.CHI_TIET_HOA_DON_DV
+            (MaHD, MaDV, MaNV_PhucVu, SoLuong, DonGia, ThanhTien)
+        SELECT @MaHD, dv.MaDV, @MaNV_PhucVu, dv.SoLuong, dv.DonGia,
+               dv.SoLuong * dv.DonGia
+        FROM @DVDat dv
+        WHERE NOT EXISTS (
+            SELECT 1
+            FROM dbo.CHI_TIET_HOA_DON_DV c WITH (HOLDLOCK)
+            WHERE c.MaHD = @MaHD AND c.MaDV = dv.MaDV
+        );
+
+        UPDATE dbo.HOA_DON
+        SET TongTienDichVu = TongTienDichVu + @TongTienBan,
+            TongThanhToan = ROUND(
+                TongTienVe * (1.0 - PhanTramGiamGia / 100.0)
+                + TongTienDichVu + @TongTienBan,
+                0
+            )
+        WHERE MaHD = @MaHD AND TrangThai = N'Đã thanh toán';
+
+        IF @@ROWCOUNT = 0
+            THROW 51241, 'Invoice is no longer paid; service sale was cancelled.', 1;
+
+        COMMIT TRANSACTION;
+
+        SELECT MaHD, TongTienVe, TongTienDichVu, PhanTramGiamGia,
+               TongThanhToan, TrangThai
+        FROM dbo.HOA_DON
+        WHERE MaHD = @MaHD;
+
+        SELECT MaDV, SoLuong, DonGia, ThanhTien
+        FROM dbo.CHI_TIET_HOA_DON_DV
+        WHERE MaHD = @MaHD
+        ORDER BY MaDV;
+    END TRY
+    BEGIN CATCH
+        IF CURSOR_STATUS('local', 'curDV') >= 0 CLOSE curDV;
+        IF CURSOR_STATUS('local', 'curDV') > -3 DEALLOCATE curDV;
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END;
+GO
+
+-- SYS02: Hủy hóa đơn giữ chỗ quầy hết hạn và hoàn lại dịch vụ vào tồn kho
+CREATE OR ALTER PROCEDURE dbo.sp_SYS02_HuyHoaDonQuaHan
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @Now DATETIME = GETDATE(), @LockResult INT,
+            @SoVeHuy INT = 0,
+            @SoHoaDonHuy INT = 0, @SoLuongHoanKho BIGINT = 0;
+    DECLARE @HoaDonChoThanhToan TABLE (MaHD VARCHAR(12) PRIMARY KEY);
+    DECLARE @VeChoThanhToan TABLE (
+        MaHD VARCHAR(12) NOT NULL,
+        MaSuat VARCHAR(10) NOT NULL,
+        MaGhe VARCHAR(15) NOT NULL,
+        MaCumRap VARCHAR(10) NOT NULL,
+        PRIMARY KEY (MaHD, MaSuat, MaGhe)
+    );
+    DECLARE @HoaDonHetHan TABLE (MaHD VARCHAR(12) PRIMARY KEY, MaCumRap VARCHAR(10) NOT NULL);
+    DECLARE @TonHoan TABLE (
+        MaCumRap VARCHAR(10) NOT NULL,
+        MaDV VARCHAR(10) NOT NULL,
+        SoLuong BIGINT NOT NULL,
+        PRIMARY KEY (MaCumRap, MaDV)
+    );
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC @LockResult = sys.sp_getapplock
+            @Resource = N'CineMax:ExpiredSeatScheduler',
+            @LockMode = N'Exclusive',
+            @LockOwner = N'Transaction',
+            @LockTimeout = 10000;
+        IF @LockResult < 0
+            THROW 51250, 'Could not acquire the expired-seat scheduler lock.', 1;
+
+        INSERT INTO @HoaDonChoThanhToan (MaHD)
+        SELECT MaHD
+        FROM dbo.HOA_DON WITH (UPDLOCK, HOLDLOCK)
+        WHERE TrangThai = N'Chờ thanh toán';
+
+        INSERT INTO @VeChoThanhToan (MaHD, MaSuat, MaGhe, MaCumRap)
+        SELECT v.MaHD, v.MaSuat, v.MaGhe, pc.MaCumRap
+        FROM @HoaDonChoThanhToan hd
+        INNER JOIN dbo.VE_XEM_PHIM v WITH (UPDLOCK, HOLDLOCK) ON v.MaHD = hd.MaHD
+        INNER JOIN dbo.SUAT_CHIEU sc ON sc.MaSuat = v.MaSuat
+        INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+        WHERE v.TrangThaiVe = N'Giữ chỗ tại quầy';
+
+        INSERT INTO @HoaDonHetHan (MaHD, MaCumRap)
+        SELECT v.MaHD, MIN(v.MaCumRap)
+        FROM @VeChoThanhToan v
+        INNER JOIN dbo.CHI_TIET_SUAT_GHE ctsg WITH (UPDLOCK, ROWLOCK)
+            ON ctsg.MaSuat = v.MaSuat AND ctsg.MaGhe = v.MaGhe
+        WHERE ctsg.TrangThai <> N'Đang giữ chỗ'
+           OR ctsg.HanGiuCho <= @Now
+        GROUP BY v.MaHD;
+
+        INSERT INTO @TonHoan (MaCumRap, MaDV, SoLuong)
+        SELECT hd.MaCumRap, ct.MaDV, SUM(CONVERT(BIGINT, ct.SoLuong))
+        FROM @HoaDonHetHan hd
+        INNER JOIN dbo.CHI_TIET_HOA_DON_DV ct WITH (UPDLOCK, HOLDLOCK)
+            ON ct.MaHD = hd.MaHD
+        GROUP BY hd.MaCumRap, ct.MaDV;
+
+        DECLARE @MaCumRap VARCHAR(10), @MaDV VARCHAR(10), @SoLuong BIGINT;
+        DECLARE curHoanKho CURSOR LOCAL FAST_FORWARD FOR
+            SELECT MaCumRap, MaDV, SoLuong
+            FROM @TonHoan
+            ORDER BY MaCumRap, MaDV;
+        OPEN curHoanKho;
+        FETCH NEXT FROM curHoanKho INTO @MaCumRap, @MaDV, @SoLuong;
+        WHILE @@FETCH_STATUS = 0
+        BEGIN
+            IF @SoLuong > 2147483647
+                THROW 51251, 'Restocked quantity exceeds the supported inventory range.', 1;
+
+            UPDATE dbo.TON_KHO_CUM_RAP WITH (UPDLOCK, ROWLOCK)
+            SET SoLuongTon = SoLuongTon + CONVERT(INT, @SoLuong),
+                NgayCapNhat = @Now
+            WHERE MaCumRap = @MaCumRap AND MaDV = @MaDV;
+            IF @@ROWCOUNT = 0
+                THROW 51252, 'Inventory row for an expired invoice was not found.', 1;
+
+            SET @SoLuongHoanKho += @SoLuong;
+            FETCH NEXT FROM curHoanKho INTO @MaCumRap, @MaDV, @SoLuong;
+        END
+        CLOSE curHoanKho;
+        DEALLOCATE curHoanKho;
+
+        UPDATE dbo.VE_XEM_PHIM
+        SET TrangThaiVe = N'Hủy - Phạt 100%'
+        WHERE MaHD IN (SELECT MaHD FROM @HoaDonHetHan)
+          AND TrangThaiVe = N'Giữ chỗ tại quầy';
+        SET @SoVeHuy = @@ROWCOUNT;
+
+        UPDATE dbo.HOA_DON
+        SET TrangThai = N'Đã hủy'
+        WHERE MaHD IN (SELECT MaHD FROM @HoaDonHetHan)
+          AND TrangThai = N'Chờ thanh toán';
+        SET @SoHoaDonHuy = @@ROWCOUNT;
+
+        COMMIT TRANSACTION;
+
+        SELECT @Now AS ThoiDiemChay,
+               @SoVeHuy AS SoVeHuy,
+               @SoHoaDonHuy AS SoHoaDonHuy,
+               @SoLuongHoanKho AS SoLuongHoanKho;
+    END TRY
+    BEGIN CATCH
+        IF CURSOR_STATUS('local', 'curHoanKho') >= 0 CLOSE curHoanKho;
+        IF CURSOR_STATUS('local', 'curHoanKho') > -3 DEALLOCATE curHoanKho;
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END;
+GO
+
+-- SYS01: Thu hồi ghế giữ chỗ đã hết hạn hoặc thuộc hóa đơn đã bị hủy
+CREATE OR ALTER PROCEDURE dbo.sp_SYS01_ThuHoiGheQuaHan
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    DECLARE @Now DATETIME = GETDATE(), @LockResult INT, @SoGheThuHoi INT = 0;
+    DECLARE @GheHoaDonHuy TABLE (MaSuat VARCHAR(10), MaGhe VARCHAR(15), PRIMARY KEY (MaSuat, MaGhe));
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        EXEC @LockResult = sys.sp_getapplock
+            @Resource = N'CineMax:ExpiredSeatScheduler',
+            @LockMode = N'Exclusive',
+            @LockOwner = N'Transaction',
+            @LockTimeout = 10000;
+        IF @LockResult < 0
+            THROW 51250, 'Could not acquire the expired-seat scheduler lock.', 1;
+
+        INSERT INTO @GheHoaDonHuy (MaSuat, MaGhe)
+        SELECT v.MaSuat, v.MaGhe
+        FROM dbo.HOA_DON hd WITH (HOLDLOCK)
+        INNER JOIN dbo.VE_XEM_PHIM v WITH (HOLDLOCK) ON v.MaHD = hd.MaHD
+        WHERE hd.TrangThai = N'Đã hủy'
+          AND v.TrangThaiVe = N'Hủy - Phạt 100%';
+
+        UPDATE dbo.CHI_TIET_SUAT_GHE WITH (UPDLOCK, ROWLOCK)
+        SET TrangThai = N'Trống',
+            ThoiDiemGiuCho = NULL,
+            HanGiuCho = NULL,
+            MaTK_GiuCho = NULL
+        WHERE TrangThai = N'Đang giữ chỗ'
+          AND HanGiuCho <= @Now;
+        SET @SoGheThuHoi = @@ROWCOUNT;
+
+        UPDATE ctsg WITH (UPDLOCK, ROWLOCK)
+        SET TrangThai = N'Trống',
+            ThoiDiemGiuCho = NULL,
+            HanGiuCho = NULL,
+            MaTK_GiuCho = NULL
+        FROM dbo.CHI_TIET_SUAT_GHE ctsg
+        INNER JOIN @GheHoaDonHuy gh
+            ON gh.MaSuat = ctsg.MaSuat AND gh.MaGhe = ctsg.MaGhe
+        WHERE ctsg.TrangThai = N'Đang giữ chỗ';
+        SET @SoGheThuHoi += @@ROWCOUNT;
+
+        COMMIT TRANSACTION;
+
+        SELECT @Now AS ThoiDiemChay, @SoGheThuHoi AS SoGheThuHoi;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+END;
+GO
