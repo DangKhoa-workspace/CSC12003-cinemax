@@ -856,6 +856,342 @@ END;
 GO
 
 -- ============================================================================
+-- QL05: Tạo suất chiếu, giữ khoảng khóa RB_10 và sinh giá ghế từ bảng giá chuẩn
+CREATE OR ALTER PROCEDURE dbo.sp_QL05_TaoSuatChieu
+    @MaPhim       VARCHAR(10),
+    @MaPhong      VARCHAR(10),
+    @NgayChieu    DATE,
+    @GioBatDau    TIME(0),
+    @KhungGio     NVARCHAR(20),
+    @LoaiNgay     NVARCHAR(20),
+    @MaSuat       VARCHAR(10) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+    SET TRANSACTION ISOLATION LEVEL SERIALIZABLE;
+
+    IF @MaPhim IS NULL OR @MaPhong IS NULL OR @NgayChieu IS NULL OR @GioBatDau IS NULL
+       OR @KhungGio IS NULL OR @LoaiNgay IS NULL
+        THROW 51051, 'Film, room, date, start time, time slot, and day type are required.', 1;
+
+    IF @GioBatDau < CAST('08:00:00' AS TIME(0))
+        THROW 51052, 'Showtime must start at or after 08:00.', 1;
+
+    DECLARE @ThoiLuong INT, @LoaiPhong NVARCHAR(20), @TrangThaiPhong NVARCHAR(30);
+    SELECT @ThoiLuong = p.ThoiLuong
+    FROM dbo.PHIM p
+    WHERE p.MaPhim = @MaPhim;
+    IF @ThoiLuong IS NULL
+        THROW 51053, 'Film was not found.', 1;
+
+    SELECT @LoaiPhong = pc.LoaiPhong, @TrangThaiPhong = pc.TrangThai
+    FROM dbo.PHONG_CHIEU pc
+    WHERE pc.MaPhong = @MaPhong;
+    IF @LoaiPhong IS NULL
+        THROW 51054, 'Room was not found.', 1;
+    IF @TrangThaiPhong <> N'Sẵn sàng'
+        THROW 51055, 'Room is not ready for a showtime.', 1;
+
+    DECLARE @ThoiDiemBatDau DATETIME2(0) =
+        DATEADD(SECOND, DATEDIFF(SECOND, CAST('00:00:00' AS TIME(0)), @GioBatDau), CAST(@NgayChieu AS DATETIME2(0)));
+    DECLARE @ThoiDiemKetThuc DATETIME2(0) = DATEADD(MINUTE, @ThoiLuong + 15, @ThoiDiemBatDau);
+    IF CAST(@ThoiDiemKetThuc AS DATE) <> @NgayChieu
+        THROW 51056, 'Film duration plus cleanup time must fit before midnight.', 1;
+
+    DECLARE @GioKetThuc TIME(0) = CAST(@ThoiDiemKetThuc AS TIME(0));
+    IF @GioKetThuc <= @GioBatDau
+        THROW 51057, 'Calculated showtime end is invalid.', 1;
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        -- IX_SUATCHIEU_PHONG_NGAY_GIO supports a serializable range lock for RB_10.
+        IF EXISTS (
+            SELECT 1
+            FROM dbo.SUAT_CHIEU WITH (UPDLOCK, HOLDLOCK, INDEX(IX_SUATCHIEU_PHONG_NGAY_GIO))
+            WHERE MaPhong = @MaPhong
+              AND NgayChieu = @NgayChieu
+              AND TrangThaiSuatChieu <> N'Hủy sự cố'
+              AND GioBatDau < @GioKetThuc
+              AND GioKetThuc > @GioBatDau
+        )
+            THROW 51058, 'Vi phạm RB_10: showtime overlaps another show in this room.', 1;
+
+        IF EXISTS (
+            SELECT 1
+            FROM dbo.GHE g
+            LEFT JOIN dbo.BANG_GIA_CHUAN bg
+                ON bg.LoaiPhong = @LoaiPhong
+               AND bg.KhungGio = @KhungGio
+               AND bg.LoaiNgay = @LoaiNgay
+               AND bg.LoaiGhe = g.LoaiGhe
+            WHERE g.MaPhong = @MaPhong
+              AND bg.MaGia IS NULL
+        )
+            THROW 51059, 'Standard ticket price is missing for at least one seat type.', 1;
+
+        IF NOT EXISTS (SELECT 1 FROM dbo.GHE WHERE MaPhong = @MaPhong)
+            THROW 51060, 'Room does not have any physical seats.', 1;
+
+        IF @MaSuat IS NULL
+        BEGIN
+            DECLARE @NextSuat INT;
+            SELECT @NextSuat = ISNULL(MAX(TRY_CONVERT(INT, SUBSTRING(MaSuat, 3, 8))), 0) + 1
+            FROM dbo.SUAT_CHIEU WITH (UPDLOCK, HOLDLOCK)
+            WHERE MaSuat LIKE 'SC%';
+            SET @MaSuat = 'SC' + RIGHT(
+                '000' + CONVERT(VARCHAR(8), @NextSuat),
+                CASE WHEN @NextSuat >= 1000 THEN LEN(CONVERT(VARCHAR(8), @NextSuat)) ELSE 3 END
+            );
+        END
+
+        INSERT INTO dbo.SUAT_CHIEU
+            (MaSuat, MaPhim, MaPhong, NgayChieu, GioBatDau, GioKetThuc, KhungGio, LoaiNgay, TrangThaiSuatChieu, GhiChuSuCo)
+        VALUES
+            (@MaSuat, @MaPhim, @MaPhong, @NgayChieu, @GioBatDau, @GioKetThuc, @KhungGio, @LoaiNgay, N'Sắp chiếu', NULL);
+
+        INSERT INTO dbo.CHI_TIET_SUAT_GHE
+            (MaSuat, MaGhe, TrangThai, ThoiDiemGiuCho, HanGiuCho, MaTK_GiuCho, GiaVe)
+        SELECT
+            @MaSuat,
+            g.MaGhe,
+            CASE WHEN g.TrangThaiGhe = N'Bảo trì' THEN N'Bảo trì' ELSE N'Trống' END,
+            NULL,
+            NULL,
+            NULL,
+            bg.GiaVe
+        FROM dbo.GHE g
+        INNER JOIN dbo.BANG_GIA_CHUAN bg
+            ON bg.LoaiPhong = @LoaiPhong
+           AND bg.KhungGio = @KhungGio
+           AND bg.LoaiNgay = @LoaiNgay
+           AND bg.LoaiGhe = g.LoaiGhe
+        WHERE g.MaPhong = @MaPhong;
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT sc.MaSuat, sc.MaPhim, p.TenPhim, sc.MaPhong, pc.TenPhong, sc.NgayChieu,
+           sc.GioBatDau, sc.GioKetThuc, sc.KhungGio, sc.LoaiNgay, sc.TrangThaiSuatChieu,
+           (SELECT COUNT(*) FROM dbo.CHI_TIET_SUAT_GHE c WHERE c.MaSuat = sc.MaSuat) AS SoGheDaTao
+    FROM dbo.SUAT_CHIEU sc
+    INNER JOIN dbo.PHIM p ON p.MaPhim = sc.MaPhim
+    INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+    WHERE sc.MaSuat = @MaSuat;
+END;
+GO
+
+-- QL06: Hủy suất hoặc chuyển phòng; vé bị ảnh hưởng chuyển sang trạng thái xử lý sự cố
+CREATE OR ALTER PROCEDURE dbo.sp_QL06_XuLySuCoSuatChieu
+    @MaSuat       VARCHAR(10),
+    @HanhDong     VARCHAR(20), -- HUY | CHUYEN_PHONG
+    @MaPhongMoi   VARCHAR(10) = NULL,
+    @GhiChuSuCo   NVARCHAR(255) = NULL
+AS
+BEGIN
+    SET NOCOUNT ON;
+    SET XACT_ABORT ON;
+
+    IF @MaSuat IS NULL OR @HanhDong IS NULL OR @HanhDong NOT IN ('HUY', 'CHUYEN_PHONG')
+        THROW 51061, 'MaSuat and a valid HUY/CHUYEN_PHONG action are required.', 1;
+    IF @HanhDong = 'CHUYEN_PHONG' AND @MaPhongMoi IS NULL
+        THROW 51062, 'MaPhongMoi is required to transfer a showtime.', 1;
+
+    DECLARE @MaPhongCu VARCHAR(10), @MaCumRap VARCHAR(10), @NgayChieu DATE,
+            @GioBatDau TIME(0), @GioKetThuc TIME(0), @KhungGio NVARCHAR(20), @LoaiNgay NVARCHAR(20),
+            @TrangThai NVARCHAR(30), @LoaiPhongMoi NVARCHAR(20), @TrangThaiPhongMoi NVARCHAR(30),
+            @SoVeAnhHuong INT = 0;
+    DECLARE @HoaDonAnhHuong TABLE (MaHD VARCHAR(12) PRIMARY KEY);
+
+    BEGIN TRY
+        BEGIN TRANSACTION;
+
+        SELECT @MaPhongCu = sc.MaPhong, @NgayChieu = sc.NgayChieu,
+               @GioBatDau = sc.GioBatDau, @GioKetThuc = sc.GioKetThuc,
+               @KhungGio = sc.KhungGio, @LoaiNgay = sc.LoaiNgay,
+               @TrangThai = sc.TrangThaiSuatChieu, @MaCumRap = pc.MaCumRap
+        FROM dbo.SUAT_CHIEU sc WITH (UPDLOCK, HOLDLOCK)
+        INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+        WHERE sc.MaSuat = @MaSuat;
+
+        IF @MaPhongCu IS NULL
+            THROW 51063, 'Showtime was not found.', 1;
+        IF @TrangThai <> N'Sắp chiếu'
+            THROW 51064, 'Only an upcoming showtime can be processed for an incident.', 1;
+
+        IF @HanhDong = 'CHUYEN_PHONG'
+        BEGIN
+            SELECT @LoaiPhongMoi = pc.LoaiPhong, @TrangThaiPhongMoi = pc.TrangThai
+            FROM dbo.PHONG_CHIEU pc
+            WHERE pc.MaPhong = @MaPhongMoi AND pc.MaCumRap = @MaCumRap;
+
+            IF @LoaiPhongMoi IS NULL
+                THROW 51065, 'Target room was not found in the same cinema cluster.', 1;
+            IF @MaPhongMoi = @MaPhongCu
+                THROW 51066, 'Target room must differ from the current room.', 1;
+            IF @TrangThaiPhongMoi <> N'Sẵn sàng'
+                THROW 51067, 'Target room is not ready.', 1;
+            IF NOT EXISTS (SELECT 1 FROM dbo.GHE WHERE MaPhong = @MaPhongMoi)
+                THROW 51072, 'Target room does not have any physical seats.', 1;
+
+            IF EXISTS (
+                SELECT 1
+                FROM dbo.SUAT_CHIEU WITH (UPDLOCK, HOLDLOCK, INDEX(IX_SUATCHIEU_PHONG_NGAY_GIO))
+                WHERE MaPhong = @MaPhongMoi
+                  AND NgayChieu = @NgayChieu
+                  AND MaSuat <> @MaSuat
+                  AND TrangThaiSuatChieu <> N'Hủy sự cố'
+                  AND GioBatDau < @GioKetThuc
+                  AND GioKetThuc > @GioBatDau
+            )
+                THROW 51068, 'Vi phạm RB_10: target room already has an overlapping showtime.', 1;
+
+            IF EXISTS (
+                SELECT 1
+                FROM dbo.GHE g
+                LEFT JOIN dbo.BANG_GIA_CHUAN bg
+                    ON bg.LoaiPhong = @LoaiPhongMoi
+                   AND bg.KhungGio = @KhungGio
+                   AND bg.LoaiNgay = @LoaiNgay
+                   AND bg.LoaiGhe = g.LoaiGhe
+                WHERE g.MaPhong = @MaPhongMoi
+                  AND bg.MaGia IS NULL
+            )
+                THROW 51069, 'Standard ticket price is missing for a target-room seat type.', 1;
+
+            IF EXISTS (
+                SELECT 1
+                FROM dbo.VE_XEM_PHIM v
+                INNER JOIN dbo.GHE oldG ON oldG.MaGhe = v.MaGhe AND oldG.MaPhong = @MaPhongCu
+                LEFT JOIN dbo.GHE newG
+                    ON newG.MaPhong = @MaPhongMoi
+                   AND newG.HangGhe = oldG.HangGhe
+                   AND newG.SoThuTu = oldG.SoThuTu
+                WHERE v.MaSuat = @MaSuat
+                  AND newG.MaGhe IS NULL
+            )
+                THROW 51070, 'Target room has no matching seat for one or more existing tickets.', 1;
+
+            INSERT INTO @HoaDonAnhHuong (MaHD)
+            SELECT DISTINCT MaHD
+            FROM dbo.VE_XEM_PHIM
+            WHERE MaSuat = @MaSuat
+              AND TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé');
+            SELECT @SoVeAnhHuong = COUNT(*)
+            FROM dbo.VE_XEM_PHIM
+            WHERE MaSuat = @MaSuat
+              AND TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé');
+
+            IF EXISTS (SELECT 1 FROM dbo.CHI_TIET_SUAT_GHE WHERE MaSuat = @MaSuat AND MaGhe IN (SELECT MaGhe FROM dbo.GHE WHERE MaPhong = @MaPhongMoi))
+                THROW 51071, 'Target-room seat rows already exist for this showtime.', 1;
+
+            INSERT INTO dbo.CHI_TIET_SUAT_GHE
+                (MaSuat, MaGhe, TrangThai, ThoiDiemGiuCho, HanGiuCho, MaTK_GiuCho, GiaVe)
+            SELECT @MaSuat, g.MaGhe,
+                   CASE WHEN g.TrangThaiGhe = N'Bảo trì' THEN N'Bảo trì' ELSE N'Trống' END,
+                   NULL, NULL, NULL, bg.GiaVe
+            FROM dbo.GHE g
+            INNER JOIN dbo.BANG_GIA_CHUAN bg
+                ON bg.LoaiPhong = @LoaiPhongMoi
+               AND bg.KhungGio = @KhungGio
+               AND bg.LoaiNgay = @LoaiNgay
+               AND bg.LoaiGhe = g.LoaiGhe
+            WHERE g.MaPhong = @MaPhongMoi;
+
+            UPDATE v
+            SET MaGhe = newG.MaGhe,
+                TrangThaiVe = CASE
+                    WHEN v.TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé')
+                    THEN N'Chờ hoàn tiền/Đổi suất'
+                    ELSE v.TrangThaiVe
+                END
+            FROM dbo.VE_XEM_PHIM v
+            INNER JOIN dbo.GHE oldG ON oldG.MaGhe = v.MaGhe AND oldG.MaPhong = @MaPhongCu
+            INNER JOIN dbo.GHE newG
+                ON newG.MaPhong = @MaPhongMoi
+               AND newG.HangGhe = oldG.HangGhe
+               AND newG.SoThuTu = oldG.SoThuTu
+            WHERE v.MaSuat = @MaSuat;
+
+            DELETE c
+            FROM dbo.CHI_TIET_SUAT_GHE c
+            INNER JOIN dbo.GHE g ON g.MaGhe = c.MaGhe
+            WHERE c.MaSuat = @MaSuat
+              AND g.MaPhong = @MaPhongCu;
+
+            UPDATE dbo.SUAT_CHIEU
+            SET MaPhong = @MaPhongMoi,
+                TrangThaiSuatChieu = N'Đã chuyển phòng',
+                GhiChuSuCo = COALESCE(@GhiChuSuCo, N'Chuyển phòng từ ' + @MaPhongCu + N' sang ' + @MaPhongMoi)
+            WHERE MaSuat = @MaSuat;
+        END
+        ELSE
+        BEGIN
+            UPDATE dbo.SUAT_CHIEU
+            SET TrangThaiSuatChieu = N'Hủy sự cố',
+                GhiChuSuCo = COALESCE(@GhiChuSuCo, N'Hủy suất do sự cố')
+            WHERE MaSuat = @MaSuat;
+
+            UPDATE dbo.CHI_TIET_SUAT_GHE
+            SET TrangThai = N'Trống',
+                ThoiDiemGiuCho = NULL,
+                HanGiuCho = NULL,
+                MaTK_GiuCho = NULL
+            WHERE MaSuat = @MaSuat
+              AND TrangThai = N'Đang giữ chỗ';
+
+            INSERT INTO @HoaDonAnhHuong (MaHD)
+            SELECT DISTINCT MaHD
+            FROM dbo.VE_XEM_PHIM
+            WHERE MaSuat = @MaSuat
+              AND TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé');
+
+            UPDATE dbo.VE_XEM_PHIM
+            SET TrangThaiVe = N'Chờ hoàn tiền/Đổi suất'
+            WHERE MaSuat = @MaSuat
+              AND TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé');
+            SET @SoVeAnhHuong = @@ROWCOUNT;
+        END
+
+        UPDATE hd
+        SET TrangThai = N'Chờ hoàn tiền/Đổi suất'
+        FROM dbo.HOA_DON hd
+        INNER JOIN @HoaDonAnhHuong affected ON affected.MaHD = hd.MaHD
+        WHERE NOT EXISTS (
+              SELECT 1
+              FROM dbo.VE_XEM_PHIM v
+              WHERE v.MaHD = hd.MaHD
+                AND v.TrangThaiVe IN (N'Giữ chỗ tại quầy', N'Đã thanh toán', N'Đã in vé')
+          );
+
+        COMMIT TRANSACTION;
+    END TRY
+    BEGIN CATCH
+        IF XACT_STATE() <> 0 ROLLBACK TRANSACTION;
+        THROW;
+    END CATCH;
+
+    SELECT sc.MaSuat, sc.MaPhim, sc.MaPhong, pc.TenPhong, sc.NgayChieu,
+           sc.GioBatDau, sc.GioKetThuc, sc.TrangThaiSuatChieu, sc.GhiChuSuCo,
+           @SoVeAnhHuong AS SoVeCanXuLy
+    FROM dbo.SUAT_CHIEU sc
+    INNER JOIN dbo.PHONG_CHIEU pc ON pc.MaPhong = sc.MaPhong
+    WHERE sc.MaSuat = @MaSuat;
+
+    SELECT v.MaVe, v.MaHD, v.MaSuat, v.MaGhe, v.TrangThaiVe, v.TienHoanTra
+    FROM dbo.VE_XEM_PHIM v
+    WHERE v.MaSuat = @MaSuat
+    ORDER BY v.MaVe;
+END;
+GO
+
+-- ============================================================================
+
 -- 4. PHÂN HỆ NHÂN VIÊN KỸ THUẬT (KT01, KT02)
 -- ============================================================================
 
